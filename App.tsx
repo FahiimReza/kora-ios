@@ -11,15 +11,19 @@ import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { AudioWaveform, Brain, Cpu } from 'lucide-react-native';
 import {
+  KOKORO_VOICE_PRESETS,
   LOCAL_MODELS,
   VOICE_PROFILES,
   appendConversationTurn,
   applyAgentAction,
   buildLlmPrompt,
+  cleanupNoiseFromTimeline,
   createInitialState,
+  deleteTimelineEntry,
   focusMemoryItem,
   forgetMemoryItem,
   generateProactiveNudge,
+  isCasualGreetingOrQuestion,
   parseLlmResponse,
   processUserMessage,
   startNewMemoryPrompt,
@@ -34,8 +38,13 @@ import {
 } from './src/engine/agentEngine';
 import { LiveAgentScreen } from './src/screens/LiveAgentScreen';
 import { MemoryScreen } from './src/screens/MemoryScreen';
-import { EngineScreen } from './src/screens/EngineScreen';
-import { initDatabase, loadStoreFromDb, syncStoreToDb } from './src/services/database';
+import { EngineScreen, type ModelTestResult } from './src/screens/EngineScreen';
+import {
+  deleteActivityLog,
+  initDatabase,
+  loadStoreFromDb,
+  syncStoreToDb,
+} from './src/services/database';
 import { llmService } from './src/services/llmService';
 import { importGgufFromFiles, listLocalGgufModels } from './src/services/modelStorageService';
 import {
@@ -58,7 +67,14 @@ export default function App() {
   const [composerTriggerKey, setComposerTriggerKey] = useState(0);
   const [livePartialTranscript, setLivePartialTranscript] = useState('');
   const [availableModels, setAvailableModels] = useState<LocalModelOption[]>(LOCAL_MODELS);
-  const [availableVoices, setAvailableVoices] = useState<VoiceProfile[]>(VOICE_PROFILES);
+  const [availableVoices, setAvailableVoices] = useState<VoiceProfile[]>([
+    ...KOKORO_VOICE_PRESETS,
+    ...VOICE_PROFILES,
+  ]);
+  const [kokoroReady, setKokoroReady] = useState(false);
+  const [kokoroReason, setKokoroReason] = useState(
+    'Kokoro weights not imported. Using iOS offline voices.'
+  );
   const [llmStatus, setLlmStatus] = useState<LlmRuntimeStatus>('unloaded');
   const [llmError, setLlmError] = useState<string | null>(null);
   const [previewingVoiceId, setPreviewingVoiceId] = useState<string | null>(null);
@@ -66,6 +82,7 @@ export default function App() {
   const storeRef = useRef(store);
   const shouldContinueLoopRef = useRef(false);
   const isProcessingTurnRef = useRef(false);
+  const reinitInFlightRef = useRef(false);
   const activeTabRef = useRef(activeTab);
 
   useEffect(() => {
@@ -76,7 +93,23 @@ export default function App() {
     activeTabRef.current = activeTab;
   }, [activeTab]);
 
-  // 1. Hydrate SQLite, local .gguf files, and iOS offline voices on mount
+  // Helper to honestly initialize a real local .gguf file
+  const initializeLocalModel = useCallback(async (fileUri: string, gpuLayers: number) => {
+    if (reinitInFlightRef.current) return;
+    reinitInFlightRef.current = true;
+    setLlmStatus('initializing');
+    setLlmError(null);
+
+    try {
+      const result = await llmService.loadModel(fileUri, { gpuLayers });
+      setLlmStatus(result.status);
+      setLlmError(result.error);
+    } finally {
+      reinitInFlightRef.current = false;
+    }
+  }, []);
+
+  // 1. Hydrate SQLite, verified .gguf files on disk, and Kokoro/iOS voices on mount
   useEffect(() => {
     let mounted = true;
     (async () => {
@@ -86,34 +119,33 @@ export default function App() {
       setStore(loaded);
       setDbReady(true);
 
-      const [diskModels, iosVoices] = await Promise.all([
+      const [diskModels, voiceInfo] = await Promise.all([
         listLocalGgufModels(),
-        voiceService.getOfflineIosVoices(),
+        voiceService.getAvailableVoices(),
       ]);
       if (!mounted) return;
-      if (diskModels.length > 0) {
-        setAvailableModels([...diskModels, ...LOCAL_MODELS]);
-      }
-      if (iosVoices.length > 0) {
-        setAvailableVoices(iosVoices);
-      }
 
-      // Auto-load previously imported .gguf if present
-      if (loaded.settings.activeModel.fileUri) {
-        setLlmStatus('loading');
-        const ok = await llmService.loadModel(loaded.settings.activeModel.fileUri);
-        if (!mounted) return;
-        setLlmStatus(llmService.getStatus());
-        setLlmError(ok ? null : llmService.getLastError());
+      setAvailableModels([...diskModels, ...LOCAL_MODELS]);
+      setAvailableVoices(voiceInfo.voices);
+      setKokoroReady(voiceInfo.kokoroReady);
+      setKokoroReason(voiceInfo.kokoroReason);
+
+      // Only attempt auto-load if a real fileUri exists AND passes verification
+      const activeUri = loaded.settings.activeModel.fileUri;
+      if (activeUri) {
+        await initializeLocalModel(activeUri, loaded.settings.gpuLayers);
+      } else {
+        setLlmStatus('unloaded');
       }
     })();
 
     return () => {
       mounted = false;
+      shouldContinueLoopRef.current = false;
       voiceService.destroy();
       llmService.unloadModel('unloaded');
     };
-  }, []);
+  }, [initializeLocalModel]);
 
   // 2. Persist state changes to SQLite
   useEffect(() => {
@@ -121,7 +153,7 @@ export default function App() {
     syncStoreToDb(store);
   }, [dbReady, store]);
 
-  // 3. Sync daily check-in notifications when settings or top exam change
+  // 3. Sync daily check-in notifications
   useEffect(() => {
     if (!dbReady) return;
     const topExam = store.memories.find((m) => m.category === 'exam') ?? store.memories[0];
@@ -137,13 +169,13 @@ export default function App() {
     store.memories,
   ]);
 
-  // 4. Auto-unload llama.rn when backgrounded to protect iPhone 11 (4 GB RAM)
+  // 4. Auto-unload llama.rn when backgrounded + guarded re-init on foreground
   useEffect(() => {
     const handleAppStateChange = async (nextState: AppStateStatus) => {
       if (nextState === 'background' || nextState === 'inactive') {
         shouldContinueLoopRef.current = false;
-        await voiceService.cancelListening();
-        await voiceService.stopSpeaking();
+        isProcessingTurnRef.current = false;
+        await voiceService.resetAudioState();
         setLivePartialTranscript('');
 
         if (llmService.isLoaded()) {
@@ -151,22 +183,23 @@ export default function App() {
           setLlmStatus('background_unloaded');
         }
         setStore((prev) =>
-          prev.voiceState === 'ended' ? prev : { ...prev, voiceState: 'paused' }
+          prev.voiceState === 'ended' ? prev : { ...prev, voiceState: 'idle' }
         );
       } else if (nextState === 'active') {
         const currentModelUri = storeRef.current.settings.activeModel.fileUri;
-        if (currentModelUri && llmService.getStatus() === 'background_unloaded') {
-          setLlmStatus('loading');
-          const ok = await llmService.loadModel(currentModelUri);
-          setLlmStatus(llmService.getStatus());
-          setLlmError(ok ? null : llmService.getLastError());
+        if (
+          currentModelUri &&
+          llmService.getStatus() === 'background_unloaded' &&
+          !reinitInFlightRef.current
+        ) {
+          await initializeLocalModel(currentModelUri, storeRef.current.settings.gpuLayers);
         }
       }
     };
 
     const sub = AppState.addEventListener('change', handleAppStateChange);
     return () => sub.remove();
-  }, []);
+  }, [initializeLocalModel]);
 
   const getSelectedVoice = useCallback((): VoiceProfile | undefined => {
     const voiceId = storeRef.current.settings.selectedVoiceId;
@@ -181,12 +214,12 @@ export default function App() {
   }, [getSelectedVoice]);
 
   const speakAndMaybeRelisten = useCallback(
-    (replyText: string, settings: EngineSettings) => {
+    async (replyText: string, settings: EngineSettings) => {
       const voice =
         availableVoices.find((v) => v.id === settings.selectedVoiceId) ??
         availableVoices[0];
 
-      voiceService.speakText(replyText, {
+      await voiceService.speakText(replyText, {
         voice,
         rate: settings.speechSpeed,
         muted: settings.speakerMuted,
@@ -200,7 +233,7 @@ export default function App() {
             startListeningCycle();
           } else {
             setStore((prev) =>
-              prev.voiceState === 'speaking' ? { ...prev, voiceState: 'paused' } : prev
+              prev.voiceState === 'speaking' ? { ...prev, voiceState: 'idle' } : prev
             );
           }
         },
@@ -209,7 +242,7 @@ export default function App() {
     [availableVoices, startListeningCycle]
   );
 
-  // Core turn handler: runs transcript -> llama.rn (or fallback rules) -> JSON action -> SQLite + notification -> TTS
+  // Core turn handler: strict separation of casual Q&A vs explicit memory/action routing
   const handleUserTurn = useCallback(
     async (rawText: string) => {
       const text = rawText.trim();
@@ -217,20 +250,27 @@ export default function App() {
       isProcessingTurnRef.current = true;
       setLivePartialTranscript('');
 
-      await voiceService.stopListening();
+      await voiceService.cancelListening();
       setStore((prev) => ({ ...prev, voiceState: 'thinking' }));
 
       let agentReply = '';
       let parsedAction: AgentAction | null = null;
       let nextStateSnapshot: AgentStore;
+      let wasAborted = false;
 
       try {
         if (llmService.isLoaded()) {
           const prompt = buildLlmPrompt(text, storeRef.current);
-          const { text: rawOutput } = await llmService.generateResponse(prompt);
-          const parsed = parseLlmResponse(rawOutput);
+          const result = await llmService.generateResponse(prompt);
+          if (result.aborted) {
+            wasAborted = true;
+            return;
+          }
+
+          const parsed = parseLlmResponse(result.text);
           agentReply = parsed.reply;
-          parsedAction = parsed.action;
+          // Guard: casual greetings/Q&A must NEVER trigger DB mutations
+          parsedAction = isCasualGreetingOrQuestion(text) ? null : parsed.action;
 
           nextStateSnapshot = appendConversationTurn(storeRef.current, text, agentReply);
           if (parsedAction) {
@@ -239,24 +279,26 @@ export default function App() {
         } else {
           const result = processUserMessage(storeRef.current, text);
           agentReply = result.agentReply;
-          parsedAction = result.action ?? null;
+          parsedAction = result.didMutateMemory ? result.action : null;
           nextStateSnapshot = result.nextState;
         }
+
+        if (parsedAction?.action === 'set_reminder') {
+          scheduleOneOffReminder(parsedAction.time, parsedAction.message);
+        }
+
+        setStore(nextStateSnapshot);
+        await speakAndMaybeRelisten(agentReply, nextStateSnapshot.settings);
       } catch (err) {
-        console.warn('[VoiceLoop] LLM failed, using fallback engine:', err);
-        const result = processUserMessage(storeRef.current, text);
-        agentReply = result.agentReply;
-        parsedAction = result.action ?? null;
-        nextStateSnapshot = result.nextState;
+        if (!wasAborted) {
+          console.warn('[VoiceLoop] Turn error, falling back:', err);
+          const fallback = processUserMessage(storeRef.current, text);
+          setStore(fallback.nextState);
+          await speakAndMaybeRelisten(fallback.agentReply, fallback.nextState.settings);
+        }
+      } finally {
+        isProcessingTurnRef.current = false;
       }
-
-      if (parsedAction?.action === 'set_reminder') {
-        scheduleOneOffReminder(parsedAction.time, parsedAction.message);
-      }
-
-      setStore(nextStateSnapshot);
-      speakAndMaybeRelisten(agentReply, nextStateSnapshot.settings);
-      isProcessingTurnRef.current = false;
     },
     [speakAndMaybeRelisten]
   );
@@ -264,14 +306,18 @@ export default function App() {
   // Wire up @react-native-voice/voice callbacks
   useEffect(() => {
     voiceService.setCallbacks({
-      onPartialTranscript: (text) => setLivePartialTranscript(text),
+      onPartialTranscript: (text) => {
+        if (voiceService.getIsSpeaking()) return;
+        setLivePartialTranscript(text);
+      },
       onFinalTranscript: (text) => {
+        if (voiceService.getIsSpeaking()) return;
         handleUserTurn(text);
       },
       onError: () => {
         setLivePartialTranscript('');
         if (storeRef.current.voiceState === 'listening') {
-          setStore((prev) => ({ ...prev, voiceState: 'paused' }));
+          setStore((prev) => ({ ...prev, voiceState: 'idle' }));
         }
       },
     });
@@ -279,6 +325,24 @@ export default function App() {
       voiceService.setCallbacks(null);
     };
   }, [handleUserTurn]);
+
+  const handleResetToIdleOrListen = useCallback(
+    async (autoListen: boolean) => {
+      shouldContinueLoopRef.current = autoListen;
+      isProcessingTurnRef.current = false;
+      await llmService.abortActiveGeneration();
+      await voiceService.resetAudioState();
+      setLivePartialTranscript('');
+
+      if (autoListen) {
+        setStore((prev) => ({ ...prev, voiceState: 'listening' }));
+        await voiceService.startListening(getSelectedVoice()?.language ?? 'en-US');
+      } else {
+        setStore((prev) => ({ ...prev, voiceState: 'ended' }));
+      }
+    },
+    [getSelectedVoice]
+  );
 
   const handleToggleSpeaker = useCallback(() => {
     setStore((prev) => {
@@ -298,60 +362,64 @@ export default function App() {
 
   const handleToggleMicPause = useCallback(async () => {
     const current = storeRef.current.voiceState;
-    if (current === 'ended') return;
+    if (current === 'ended') {
+      await handleResetToIdleOrListen(true);
+      return;
+    }
 
     if (current === 'listening' || current === 'speaking' || current === 'thinking') {
       shouldContinueLoopRef.current = false;
-      await voiceService.cancelListening();
-      await voiceService.stopSpeaking();
+      isProcessingTurnRef.current = false;
+      await llmService.abortActiveGeneration();
+      await voiceService.resetAudioState();
       setLivePartialTranscript('');
       setStore((prev) => ({ ...prev, voiceState: 'paused' }));
     } else {
       shouldContinueLoopRef.current = true;
       await startListeningCycle();
     }
-  }, [startListeningCycle]);
+  }, [handleResetToIdleOrListen, startListeningCycle]);
 
+  // Fixes Standby deadlock: Retry aborts any in-flight LLM call, resets STT/TTS, restarts cleanly
   const handleEndOrResumeSession = useCallback(async () => {
     const current = storeRef.current.voiceState;
-    await voiceService.cancelListening();
-    await voiceService.stopSpeaking();
-    setLivePartialTranscript('');
-
     if (current === 'ended') {
-      shouldContinueLoopRef.current = true;
-      await startListeningCycle();
+      await handleResetToIdleOrListen(true);
     } else {
-      shouldContinueLoopRef.current = false;
-      setStore((prev) => ({ ...prev, voiceState: 'ended' }));
+      await handleResetToIdleOrListen(false);
     }
-  }, [startListeningCycle]);
+  }, [handleResetToIdleOrListen]);
 
   const handleOrbTap = useCallback(async () => {
     const current = storeRef.current.voiceState;
-    if (current === 'ended' || current === 'paused') {
+    if (current === 'ended') {
+      await handleResetToIdleOrListen(true);
+      return;
+    }
+    if (current === 'paused' || current === 'idle') {
       shouldContinueLoopRef.current = true;
       await startListeningCycle();
       return;
     }
-
+    if (current === 'thinking') {
+      // Allow tapping orb during a stalled think to hard reset cleanly
+      await handleResetToIdleOrListen(true);
+      return;
+    }
     if (current === 'listening') {
-      // Allow tapping the orb while listening to trigger a proactive check-in
       await voiceService.cancelListening();
       setLivePartialTranscript('');
       const { nextState, agentReply } = generateProactiveNudge(storeRef.current);
       setStore(nextState);
-      speakAndMaybeRelisten(agentReply, nextState.settings);
+      await speakAndMaybeRelisten(agentReply, nextState.settings);
       return;
     }
-
-    // Barge-in / interrupt agent speaking
     if (current === 'speaking') {
       await voiceService.stopSpeaking();
       shouldContinueLoopRef.current = true;
       await startListeningCycle();
     }
-  }, [speakAndMaybeRelisten, startListeningCycle]);
+  }, [handleResetToIdleOrListen, speakAndMaybeRelisten, startListeningCycle]);
 
   const handleFocusMemoryItem = useCallback(
     (itemId: string) => {
@@ -375,6 +443,15 @@ export default function App() {
 
   const handleForgetMemoryItem = useCallback((itemId: string) => {
     setStore((prev) => forgetMemoryItem(prev, itemId));
+  }, []);
+
+  const handleDeleteTimelineEntry = useCallback((entryId: string) => {
+    deleteActivityLog(entryId).catch(() => {});
+    setStore((prev) => deleteTimelineEntry(prev, entryId));
+  }, []);
+
+  const handleClearNoiseTimeline = useCallback(() => {
+    setStore((prev) => cleanupNoiseFromTimeline(prev));
   }, []);
 
   const handleTellSomethingNew = useCallback(() => {
@@ -401,40 +478,65 @@ export default function App() {
     setAvailableModels([...diskModels, ...LOCAL_MODELS]);
   }, []);
 
-  const handleSelectLocalModel = useCallback(async (model: LocalModelOption) => {
-    setStore((prev) => ({
-      ...prev,
-      settings: {
-        ...prev.settings,
-        activeModel: model,
-      },
-    }));
+  const handleSelectLocalModel = useCallback(
+    async (model: LocalModelOption) => {
+      setStore((prev) => ({
+        ...prev,
+        settings: {
+          ...prev.settings,
+          activeModel: model,
+        },
+      }));
 
-    if (model.fileUri) {
-      setLlmStatus('loading');
-      setLlmError(null);
-      const ok = await llmService.loadModel(model.fileUri);
-      setLlmStatus(llmService.getStatus());
-      setLlmError(ok ? null : llmService.getLastError());
-    } else {
-      await llmService.unloadModel('unloaded');
-      setLlmStatus('unloaded');
-      setLlmError(null);
-    }
-  }, []);
+      if (model.fileUri) {
+        await initializeLocalModel(model.fileUri, storeRef.current.settings.gpuLayers);
+      } else {
+        await llmService.unloadModel('unloaded');
+        setLlmStatus('unloaded');
+        setLlmError(null);
+      }
+    },
+    [initializeLocalModel]
+  );
 
   const handleImportGguf = useCallback(async () => {
+    setLlmStatus('importing');
+    setLlmError(null);
+
     const { model, error } = await importGgufFromFiles();
     if (error) {
       setLlmStatus('error');
       setLlmError(error);
       return;
     }
-    if (!model) return;
+    if (!model) {
+      setLlmStatus(llmService.isLoaded() ? 'loaded' : 'unloaded');
+      return;
+    }
 
     await handleRefreshModels();
     await handleSelectLocalModel(model);
   }, [handleRefreshModels, handleSelectLocalModel]);
+
+  const handleRetryInitModel = useCallback(async () => {
+    const uri = storeRef.current.settings.activeModel.fileUri;
+    if (!uri) {
+      setLlmStatus('error');
+      setLlmError('No .gguf file imported yet. Tap Models → Import .GGUF from Files app.');
+      return;
+    }
+    await initializeLocalModel(uri, storeRef.current.settings.gpuLayers);
+  }, [initializeLocalModel]);
+
+  const handleUnloadModel = useCallback(async () => {
+    await llmService.unloadModel('unloaded');
+    setLlmStatus('unloaded');
+    setLlmError(null);
+  }, []);
+
+  const handleTestModel = useCallback(async (): Promise<ModelTestResult> => {
+    return llmService.testModel();
+  }, []);
 
   const handleStopVoicePreview = useCallback(() => {
     setPreviewingVoiceId(null);
@@ -469,6 +571,8 @@ export default function App() {
           {activeTab === 'agent' && (
             <LiveAgentScreen
               store={store}
+              llmStatus={llmStatus}
+              kokoroReady={kokoroReady}
               livePartialTranscript={livePartialTranscript}
               autoOpenComposerKey={composerTriggerKey}
               onToggleSpeaker={handleToggleSpeaker}
@@ -477,6 +581,7 @@ export default function App() {
               onSendQuickReply={handleUserTurn}
               onOrbTap={handleOrbTap}
               onOpenMemory={() => setActiveTab('memory')}
+              onOpenEngine={() => setActiveTab('engine')}
             />
           )}
 
@@ -486,6 +591,8 @@ export default function App() {
               onFocusItem={handleFocusMemoryItem}
               onUpdateItem={handleUpdateMemoryItem}
               onForgetItem={handleForgetMemoryItem}
+              onDeleteTimelineEntry={handleDeleteTimelineEntry}
+              onClearNoiseTimeline={handleClearNoiseTimeline}
               onTellSomethingNew={handleTellSomethingNew}
               onReturnToAgent={() => setActiveTab('agent')}
             />
@@ -498,9 +605,14 @@ export default function App() {
               availableVoices={availableVoices}
               llmStatus={llmStatus}
               llmError={llmError}
+              kokoroReady={kokoroReady}
+              kokoroReason={kokoroReason}
               onUpdateSettings={handleUpdateSettings}
               onSelectLocalModel={handleSelectLocalModel}
               onImportGguf={handleImportGguf}
+              onRetryInitModel={handleRetryInitModel}
+              onUnloadModel={handleUnloadModel}
+              onTestModel={handleTestModel}
               onRefreshModels={handleRefreshModels}
               onPreviewVoice={handlePreviewVoice}
               onStopVoicePreview={handleStopVoicePreview}

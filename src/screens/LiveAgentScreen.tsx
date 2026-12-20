@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   KeyboardAvoidingView,
   Platform,
@@ -26,12 +26,16 @@ import {
   getStatusLabel,
   validateQuickReply,
   type AgentStore,
+  type LlmRuntimeStatus,
+  type TranscriptMessage,
 } from '../engine/agentEngine';
 import { AgentOrb } from '../components/AgentOrb';
 import { COLORS } from '../theme/colors';
 
 interface LiveAgentScreenProps {
   store: AgentStore;
+  llmStatus: LlmRuntimeStatus;
+  kokoroReady: boolean;
   livePartialTranscript: string;
   autoOpenComposerKey?: number;
   onToggleSpeaker: () => void;
@@ -40,10 +44,39 @@ interface LiveAgentScreenProps {
   onSendQuickReply: (text: string) => void;
   onOrbTap: () => void;
   onOpenMemory: () => void;
+  onOpenEngine: () => void;
 }
+
+const TranscriptRow = React.memo(function TranscriptRow({
+  msg,
+  isLatest,
+}: {
+  msg: TranscriptMessage;
+  isLatest: boolean;
+}) {
+  const isAgent = msg.speaker === 'agent';
+  return (
+    <View style={[styles.messageWrap, isAgent ? styles.alignStart : styles.alignEnd]}>
+      <Text style={styles.speakerLabel}>{isAgent ? 'Agent' : 'You'}</Text>
+      <Text
+        style={
+          isAgent
+            ? isLatest
+              ? styles.agentLatestText
+              : styles.agentOlderText
+            : styles.userText
+        }
+      >
+        {msg.text}
+      </Text>
+    </View>
+  );
+});
 
 export function LiveAgentScreen({
   store,
+  llmStatus,
+  kokoroReady,
   livePartialTranscript,
   autoOpenComposerKey = 0,
   onToggleSpeaker,
@@ -52,6 +85,7 @@ export function LiveAgentScreen({
   onSendQuickReply,
   onOrbTap,
   onOpenMemory,
+  onOpenEngine,
 }: LiveAgentScreenProps) {
   const [composerOpen, setComposerOpen] = useState(autoOpenComposerKey > 0);
   const [draft, setDraft] = useState('');
@@ -60,7 +94,7 @@ export function LiveAgentScreen({
   const inputRef = useRef<TextInput | null>(null);
 
   const isEnded = store.voiceState === 'ended';
-  const isPaused = store.voiceState === 'paused';
+  const isPaused = store.voiceState === 'paused' || store.voiceState === 'idle';
   const isSpeaking = store.voiceState === 'speaking';
   const isThinking = store.voiceState === 'thinking';
   const isLive = store.voiceState === 'listening' || isSpeaking || isThinking;
@@ -73,7 +107,8 @@ export function LiveAgentScreen({
 
   useEffect(() => {
     if (composerOpen) {
-      setTimeout(() => inputRef.current?.focus(), 80);
+      const id = setTimeout(() => inputRef.current?.focus(), 80);
+      return () => clearTimeout(id);
     }
   }, [composerOpen]);
 
@@ -99,7 +134,7 @@ export function LiveAgentScreen({
     setComposerOpen(false);
   };
 
-  const visibleMessages = store.messages.slice(-3);
+  const visibleMessages = useMemo(() => store.messages.slice(-4), [store.messages]);
   const relativeHint = getRelativeNudgeHint(store.tracking.nextNudge);
 
   const dotColor = isSpeaking
@@ -110,6 +145,9 @@ export function LiveAgentScreen({
         ? COLORS.textPrimary
         : COLORS.textSubtle;
 
+  const modelBadge = llmStatus === 'loaded' ? 'GGUF Live' : 'Rules';
+  const voiceBadge = kokoroReady ? 'CoCo' : 'iOS Voice';
+
   return (
     <KeyboardAvoidingView
       style={styles.root}
@@ -118,9 +156,22 @@ export function LiveAgentScreen({
     >
       {/* 1. Top Bar */}
       <View style={styles.header}>
-        <View style={styles.statusPill}>
-          <View style={[styles.statusDot, { backgroundColor: dotColor }]} />
-          <Text style={styles.statusText}>{getStatusLabel(store.voiceState)}</Text>
+        <View style={styles.headerLeft}>
+          <View style={styles.statusPill}>
+            <View style={[styles.statusDot, { backgroundColor: dotColor }]} />
+            <Text style={styles.statusText}>{getStatusLabel(store.voiceState)}</Text>
+          </View>
+
+          <Pressable onPress={onOpenEngine} style={styles.engineMiniBadge}>
+            <Text
+              style={[
+                styles.engineMiniText,
+                llmStatus === 'loaded' && { color: COLORS.emerald },
+              ]}
+            >
+              {modelBadge} · {voiceBadge}
+            </Text>
+          </Pressable>
         </View>
 
         <Pressable
@@ -142,7 +193,7 @@ export function LiveAgentScreen({
         <AgentOrb
           voiceState={store.voiceState}
           onActivate={onOrbTap}
-          size={composerOpen ? 164 : 216}
+          size={composerOpen ? 160 : 216}
         />
       </View>
 
@@ -153,29 +204,13 @@ export function LiveAgentScreen({
         contentContainerStyle={styles.transcriptContent}
         showsVerticalScrollIndicator={false}
       >
-        {visibleMessages.map((msg, idx) => {
-          const isLatest = idx === visibleMessages.length - 1 && !livePartialTranscript;
-          const isAgent = msg.speaker === 'agent';
-          return (
-            <View
-              key={msg.id}
-              style={[styles.messageWrap, isAgent ? styles.alignStart : styles.alignEnd]}
-            >
-              <Text style={styles.speakerLabel}>{isAgent ? 'Agent' : 'You'}</Text>
-              <Text
-                style={[
-                  isAgent
-                    ? isLatest
-                      ? styles.agentLatestText
-                      : styles.agentOlderText
-                    : styles.userText,
-                ]}
-              >
-                {msg.text}
-              </Text>
-            </View>
-          );
-        })}
+        {visibleMessages.map((msg, idx) => (
+          <TranscriptRow
+            key={msg.id}
+            msg={msg}
+            isLatest={idx === visibleMessages.length - 1 && !livePartialTranscript}
+          />
+        ))}
 
         {livePartialTranscript.length > 0 && (
           <View style={[styles.messageWrap, styles.alignEnd]}>
@@ -214,7 +249,7 @@ export function LiveAgentScreen({
               }}
               onSubmitEditing={handleSubmit}
               returnKeyType="send"
-              placeholder="Reply to agent…"
+              placeholder="Reply or ask anything…"
               placeholderTextColor={COLORS.textSubtle}
               style={styles.textInput}
             />
@@ -252,7 +287,7 @@ export function LiveAgentScreen({
         </Pressable>
       </View>
 
-      {/* 5. Bottom Controls: Mic Pause/Talk, Keyboard, End/Resume */}
+      {/* 5. Bottom Controls: Mic Talk/Pause, Keyboard, End/Reset */}
       <View style={styles.controlsRow}>
         <Pressable
           onPress={onToggleMicPause}
@@ -293,7 +328,7 @@ export function LiveAgentScreen({
         <Pressable
           onPress={onEndOrResumeSession}
           accessibilityRole="button"
-          accessibilityLabel={isEnded ? 'Start conversation' : 'End conversation'}
+          accessibilityLabel={isEnded ? 'Reset and restart voice loop' : 'Stop and reset session'}
           style={({ pressed }) => [
             styles.circleBtn,
             isEnded && styles.circleBtnResume,
@@ -301,7 +336,7 @@ export function LiveAgentScreen({
           ]}
         >
           {isEnded ? (
-            <RotateCcw size={21} color={COLORS.bg} strokeWidth={2} />
+            <RotateCcw size={21} color={COLORS.bg} strokeWidth={2.1} />
           ) : (
             <X size={22} color={COLORS.textSecondary} strokeWidth={1.85} />
           )}
@@ -325,7 +360,12 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     gap: 8,
   },
+  headerLeft: {
+    flex: 1,
+    gap: 6,
+  },
   statusPill: {
+    alignSelf: 'flex-start',
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
@@ -347,6 +387,16 @@ const styles = StyleSheet.create({
     fontWeight: '500',
     color: COLORS.textSecondary,
   },
+  engineMiniBadge: {
+    alignSelf: 'flex-start',
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+  },
+  engineMiniText: {
+    fontSize: 10.5,
+    fontWeight: '500',
+    color: COLORS.textSubtle,
+  },
   iconBtn: {
     width: 44,
     height: 44,
@@ -360,11 +410,11 @@ const styles = StyleSheet.create({
   orbSection: {
     alignItems: 'center',
     justifyContent: 'center',
-    marginTop: 12,
+    marginTop: 8,
     marginBottom: 4,
   },
   orbSectionCompact: {
-    marginTop: 2,
+    marginTop: 0,
     marginBottom: 0,
   },
   transcriptScroll: {
@@ -376,7 +426,7 @@ const styles = StyleSheet.create({
     justifyContent: 'flex-end',
     gap: 14,
     paddingHorizontal: 4,
-    paddingTop: 12,
+    paddingTop: 10,
     paddingBottom: 6,
   },
   messageWrap: {
@@ -476,7 +526,7 @@ const styles = StyleSheet.create({
   errorText: {
     marginTop: 6,
     fontSize: 11,
-    color: COLORS.amber,
+    color: COLORS.coolWarn,
   },
   pillRow: {
     marginTop: 12,

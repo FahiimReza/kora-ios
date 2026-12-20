@@ -17,8 +17,10 @@ import {
   FolderOpen,
   Play,
   Plus,
+  RotateCcw,
   Volume2,
   X,
+  Zap,
 } from 'lucide-react-native';
 import {
   addCheckInSlot,
@@ -33,15 +35,28 @@ import {
 } from '../engine/agentEngine';
 import { COLORS } from '../theme/colors';
 
+export interface ModelTestResult {
+  ok: boolean;
+  reply: string;
+  latencyMs: number;
+  tokensPerSecond: number | null;
+  error?: string;
+}
+
 interface EngineScreenProps {
   settings: EngineSettings;
   availableModels: LocalModelOption[];
   availableVoices: VoiceProfile[];
   llmStatus: LlmRuntimeStatus;
   llmError: string | null;
+  kokoroReady: boolean;
+  kokoroReason: string;
   onUpdateSettings: (patch: Partial<EngineSettings>) => void;
   onSelectLocalModel: (model: LocalModelOption) => void;
   onImportGguf: () => Promise<void>;
+  onRetryInitModel: () => Promise<void>;
+  onUnloadModel: () => Promise<void>;
+  onTestModel: () => Promise<ModelTestResult>;
   onRefreshModels: () => Promise<void>;
   onPreviewVoice: (voice: VoiceProfile) => void;
   onStopVoicePreview: () => void;
@@ -50,9 +65,16 @@ interface EngineScreenProps {
 
 const RAM_COLORS: Record<RamPressureLevel, string> = {
   optimal: COLORS.emerald,
-  elevated: COLORS.amber,
-  tight: COLORS.red,
+  elevated: COLORS.coolWarn,
+  tight: COLORS.danger,
 };
+
+const GPU_LAYER_PRESETS = [
+  { label: '0 (CPU)', value: 0 },
+  { label: '16 (Safe)', value: 16 },
+  { label: '24 (A13)', value: 24 },
+  { label: '99 (All)', value: 99 },
+];
 
 export function EngineScreen({
   settings,
@@ -60,9 +82,14 @@ export function EngineScreen({
   availableVoices,
   llmStatus,
   llmError,
+  kokoroReady,
+  kokoroReason,
   onUpdateSettings,
   onSelectLocalModel,
   onImportGguf,
+  onRetryInitModel,
+  onUnloadModel,
+  onTestModel,
   onRefreshModels,
   onPreviewVoice,
   onStopVoicePreview,
@@ -73,7 +100,8 @@ export function EngineScreen({
   const [addingTime, setAddingTime] = useState(false);
   const [newTimeValue, setNewTimeValue] = useState('18:30');
   const [timeError, setTimeError] = useState<string | null>(null);
-  const [importing, setImporting] = useState(false);
+  const [testingModel, setTestingModel] = useState(false);
+  const [testResult, setTestResult] = useState<ModelTestResult | null>(null);
 
   const { activeModel } = settings;
   const ramPressure = getRamPressure(activeModel.ramUsedGb, activeModel.ramTotalGb);
@@ -88,29 +116,39 @@ export function EngineScreen({
   }, [filesPickerOpen, onRefreshModels]);
 
   const statusText = (() => {
-    if (llmStatus === 'loading') return 'Loading into RAM · n_ctx 1024…';
-    if (llmStatus === 'loaded') return 'Loaded · Offline · n_ctx 1024';
-    if (llmStatus === 'background_unloaded') return 'Unloaded in background · n_ctx 1024';
-    if (llmStatus === 'error') return llmError || 'Load error · Fallback engine active';
-    return activeModel.statusLabel;
+    if (llmStatus === 'importing') return 'Copying .gguf to app storage…';
+    if (llmStatus === 'initializing') return `Initializing llama.rn · n_ctx 1024 · GPU ${settings.gpuLayers}…`;
+    if (llmStatus === 'loaded') return `Loaded · Offline · n_ctx 1024 · GPU ${settings.gpuLayers}`;
+    if (llmStatus === 'background_unloaded') return 'Unloaded in background (RAM protected)';
+    if (llmStatus === 'error') return 'Initialization failed';
+    return activeModel.fileUri ? 'On disk · Unloaded' : 'Unloaded · Import a .gguf file';
   })();
 
   const statusDotColor =
     llmStatus === 'loaded'
       ? COLORS.emerald
-      : llmStatus === 'loading'
+      : llmStatus === 'initializing' || llmStatus === 'importing'
         ? COLORS.emeraldLight
         : llmStatus === 'error'
-          ? COLORS.amber
+          ? COLORS.danger
           : COLORS.textSubtle;
 
+  const isBusy = llmStatus === 'importing' || llmStatus === 'initializing';
+
   const handleImportPress = async () => {
-    setImporting(true);
+    setTestResult(null);
+    await onImportGguf();
+    setFilesPickerOpen(false);
+  };
+
+  const handleTestPress = async () => {
+    setTestingModel(true);
+    setTestResult(null);
     try {
-      await onImportGguf();
-      setFilesPickerOpen(false);
+      const res = await onTestModel();
+      setTestResult(res);
     } finally {
-      setImporting(false);
+      setTestingModel(false);
     }
   };
 
@@ -149,11 +187,11 @@ export function EngineScreen({
           <Text style={styles.title}>Agent Brain</Text>
         </View>
 
-        {/* 1. Local Model Card */}
+        {/* 1. Honest Local Model Card */}
         <View style={styles.card}>
           <View style={styles.modelTopRow}>
             <View style={styles.modelMeta}>
-              <Text style={styles.fieldLabel}>Active Model</Text>
+              <Text style={styles.fieldLabel}>Selected Model</Text>
               <Text style={styles.modelName} numberOfLines={1}>
                 {activeModel.name}
               </Text>
@@ -162,21 +200,27 @@ export function EngineScreen({
           </View>
 
           <View style={styles.statusRow}>
-            {llmStatus === 'loading' ? (
+            {isBusy ? (
               <ActivityIndicator size="small" color={COLORS.emerald} />
             ) : (
               <View style={[styles.statusDot, { backgroundColor: statusDotColor }]} />
             )}
-            <Text style={[styles.statusLabel, { color: statusDotColor }]} numberOfLines={1}>
+            <Text style={[styles.statusLabel, { color: statusDotColor }]} numberOfLines={2}>
               {statusText}
             </Text>
           </View>
+
+          {llmStatus === 'error' && llmError && (
+            <View style={styles.errorBox}>
+              <Text style={styles.errorBoxText}>{llmError}</Text>
+            </View>
+          )}
 
           {/* Reactive RAM meter */}
           <View style={styles.ramWrap}>
             <View style={styles.ramLabelRow}>
               <Text style={styles.ramValue}>
-                {activeModel.ramUsedGb.toFixed(1)} GB / {activeModel.ramTotalGb.toFixed(1)} GB iPhone 11 RAM
+                Est. {activeModel.ramUsedGb.toFixed(1)} GB / {activeModel.ramTotalGb.toFixed(1)} GB iPhone 11 RAM
               </Text>
               <Text style={[styles.ramPressure, { color: ramColor }]}>
                 {ramPressure.percent}% · {ramPressure.label}
@@ -192,26 +236,138 @@ export function EngineScreen({
             </View>
           </View>
 
-          {/* Import .GGUF from Files */}
-          <Pressable
-            onPress={() => setFilesPickerOpen((open) => !open)}
-            style={({ pressed }) => [styles.importBtn, pressed && styles.pressed]}
-          >
-            <FolderOpen size={14} color={COLORS.textPrimary} strokeWidth={1.85} />
-            <Text style={styles.importBtnText}>Import .GGUF from Files</Text>
-          </Pressable>
+          {/* A13 Safe GPU Layer Tuning */}
+          <View style={styles.gpuRow}>
+            <Text style={styles.gpuLabel}>Metal GPU layers</Text>
+            <View style={styles.gpuPills}>
+              {GPU_LAYER_PRESETS.map((preset) => {
+                const selected = settings.gpuLayers === preset.value;
+                return (
+                  <Pressable
+                    key={preset.value}
+                    onPress={() => onUpdateSettings({ gpuLayers: preset.value })}
+                    style={[
+                      styles.gpuPill,
+                      selected && styles.gpuPillActive,
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.gpuPillText,
+                        selected && styles.gpuPillTextActive,
+                      ]}
+                    >
+                      {preset.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          </View>
+
+          {/* Primary Controls: Import / Test / Retry / Unload */}
+          <View style={styles.modelActionsRow}>
+            <Pressable
+              disabled={isBusy}
+              onPress={() => setFilesPickerOpen((open) => !open)}
+              style={({ pressed }) => [
+                styles.importBtn,
+                styles.flex1,
+                isBusy && styles.disabled,
+                pressed && styles.pressed,
+              ]}
+            >
+              <FolderOpen size={14} color={COLORS.textPrimary} strokeWidth={1.85} />
+              <Text style={styles.importBtnText}>Models</Text>
+            </Pressable>
+
+            {llmStatus === 'loaded' ? (
+              <>
+                <Pressable
+                  disabled={testingModel}
+                  onPress={handleTestPress}
+                  style={({ pressed }) => [
+                    styles.testBtn,
+                    styles.flex1,
+                    pressed && styles.pressed,
+                  ]}
+                >
+                  {testingModel ? (
+                    <ActivityIndicator size="small" color={COLORS.bg} />
+                  ) : (
+                    <>
+                      <Zap size={13} color={COLORS.bg} strokeWidth={2.25} />
+                      <Text style={styles.testBtnText}>Test</Text>
+                    </>
+                  )}
+                </Pressable>
+                <Pressable
+                  onPress={() => {
+                    setTestResult(null);
+                    onUnloadModel();
+                  }}
+                  style={({ pressed }) => [styles.unloadBtn, pressed && styles.pressed]}
+                >
+                  <Text style={styles.unloadBtnText}>Unload</Text>
+                </Pressable>
+              </>
+            ) : activeModel.fileUri ? (
+              <Pressable
+                disabled={isBusy}
+                onPress={onRetryInitModel}
+                style={({ pressed }) => [
+                  styles.retryBtn,
+                  styles.flex1,
+                  isBusy && styles.disabled,
+                  pressed && styles.pressed,
+                ]}
+              >
+                <RotateCcw size={13} color={COLORS.emerald} strokeWidth={2.1} />
+                <Text style={styles.retryBtnText}>
+                  {llmStatus === 'error' ? 'Retry Init' : 'Load Model'}
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
+
+          {testResult && (
+            <View
+              style={[
+                styles.testResultBox,
+                testResult.ok ? styles.testOk : styles.testErr,
+              ]}
+            >
+              {testResult.ok ? (
+                <>
+                  <Text style={styles.testMetric}>
+                    {testResult.latencyMs} ms
+                    {testResult.tokensPerSecond ? ` · ${testResult.tokensPerSecond} tok/s` : ''}
+                  </Text>
+                  <Text style={styles.testReply} numberOfLines={2}>
+                    &ldquo;{testResult.reply}&rdquo;
+                  </Text>
+                </>
+              ) : (
+                <Text style={styles.errorBoxText}>{testResult.error}</Text>
+              )}
+            </View>
+          )}
 
           {filesPickerOpen && (
             <View style={styles.pickerPanel}>
               <Text style={styles.pickerHeader}>On My iPhone · Kora Models</Text>
               {availableModels.map((model) => {
-                const selected = model.id === activeModel.id || (model.fileUri && model.fileUri === activeModel.fileUri);
+                const selected =
+                  (model.fileUri && model.fileUri === activeModel.fileUri) ||
+                  (!model.fileUri && model.id === activeModel.id && !activeModel.fileUri);
                 const itemPressure = getRamPressure(model.ramUsedGb, model.ramTotalGb);
                 const itemColor = RAM_COLORS[itemPressure.level];
+                const isOnDisk = Boolean(model.fileUri);
                 return (
                   <Pressable
                     key={model.fileUri ?? model.id}
                     onPress={() => {
+                      setTestResult(null);
                       onSelectLocalModel(model);
                       setFilesPickerOpen(false);
                     }}
@@ -222,7 +378,7 @@ export function EngineScreen({
                         {model.name}
                       </Text>
                       <Text style={styles.modelOptionMeta}>
-                        ~{model.sizeMb} MB · {model.ramUsedGb.toFixed(1)} GB RAM ·{' '}
+                        {isOnDisk ? 'On disk' : 'Not imported'} · ~{model.sizeMb} MB ·{' '}
                         <Text style={{ color: itemColor }}>{itemPressure.label}</Text>
                       </Text>
                     </View>
@@ -235,14 +391,10 @@ export function EngineScreen({
 
               <Pressable
                 onPress={handleImportPress}
-                disabled={importing}
+                disabled={isBusy}
                 style={({ pressed }) => [styles.browseBtn, pressed && styles.pressed]}
               >
-                {importing ? (
-                  <ActivityIndicator size="small" color={COLORS.emerald} />
-                ) : (
-                  <Text style={styles.browseBtnText}>Browse Files app…</Text>
-                )}
+                <Text style={styles.browseBtnText}>Import .GGUF from Files app…</Text>
               </Pressable>
             </View>
           )}
@@ -250,26 +402,29 @@ export function EngineScreen({
 
         {/* 2. Interactive Voice Loop Card */}
         <View style={styles.groupedCard}>
-          {/* Offline Voice Dropdown */}
           <View style={styles.voiceSection}>
             <View style={styles.voiceLabelRow}>
               <Text style={styles.voiceLabel}>Offline Voice</Text>
-              <Text style={styles.voiceSubLabel}>Local TTS</Text>
+              <Text style={[styles.voiceSubLabel, kokoroReady && { color: COLORS.emerald }]}>
+                {kokoroReady ? 'Kokoro Ready' : 'iOS Fallback Active'}
+              </Text>
             </View>
             <Pressable
               onPress={() => setVoiceSheetOpen(true)}
               style={({ pressed }) => [styles.dropdownBtn, pressed && styles.pressed]}
             >
               <Text style={styles.dropdownText} numberOfLines={1}>
-                {selectedVoice?.label ?? 'Samantha — iOS On-Device'}
+                {selectedVoice?.label ?? 'CoCo Heart — Kokoro Neural'}
               </Text>
               <ChevronDown size={16} color={COLORS.textSubtle} strokeWidth={1.85} />
             </Pressable>
+            {!kokoroReady && (
+              <Text style={styles.kokoroHint}>{kokoroReason}</Text>
+            )}
           </View>
 
           <View style={styles.divider} />
 
-          {/* Toggle 1 */}
           <View style={styles.toggleRow}>
             <Text style={styles.toggleLabel}>Continuous hands-free conversation</Text>
             <Switch
@@ -282,7 +437,6 @@ export function EngineScreen({
 
           <View style={styles.divider} />
 
-          {/* Toggle 2 */}
           <View style={styles.toggleRow}>
             <Text style={styles.toggleLabel}>Auto-interrupt when I speak</Text>
             <Switch
@@ -295,7 +449,6 @@ export function EngineScreen({
 
           <View style={styles.divider} />
 
-          {/* Speech Speed Slider */}
           <View style={styles.sliderSection}>
             <View style={styles.sliderHeader}>
               <Text style={styles.toggleLabel}>Speech Speed</Text>
@@ -454,7 +607,9 @@ export function EngineScreen({
               <View>
                 <Text style={styles.sheetTitle}>Offline Voice</Text>
                 <Text style={styles.sheetSubtitle}>
-                  On-device iOS voices · tap play to sample
+                  {kokoroReady
+                    ? 'Kokoro neural voices ready · tap play to sample'
+                    : 'Kokoro presets (iOS offline fallback active)'}
                 </Text>
               </View>
               <Pressable
@@ -468,52 +623,58 @@ export function EngineScreen({
               </Pressable>
             </View>
 
-            <View style={styles.voiceList}>
-              {availableVoices.map((voice) => {
-                const isSelected = voice.id === settings.selectedVoiceId;
-                const isPreviewing = previewingVoiceId === voice.id;
-                return (
-                  <View
-                    key={voice.id}
-                    style={[
-                      styles.voiceOption,
-                      isSelected && styles.voiceOptionSelected,
-                    ]}
-                  >
-                    <Pressable
-                      onPress={() => onUpdateSettings({ selectedVoiceId: voice.id })}
-                      style={styles.voiceOptionMain}
-                    >
-                      <View style={styles.voiceOptionInfo}>
-                        <Text style={styles.voiceOptionName}>{voice.name}</Text>
-                        <Text style={styles.voiceOptionMeta}>
-                          {isPreviewing
-                            ? 'Playing sample…'
-                            : voice.label.split('—')[1]?.trim() || 'iOS On-Device'}
-                        </Text>
-                      </View>
-                      {isSelected && (
-                        <Check size={16} color={COLORS.emerald} strokeWidth={2.4} />
-                      )}
-                    </Pressable>
-
-                    <Pressable
-                      onPress={() => onPreviewVoice(voice)}
+            <ScrollView style={styles.voiceScroll} showsVerticalScrollIndicator={false}>
+              <View style={styles.voiceList}>
+                {availableVoices.map((voice) => {
+                  const isSelected = voice.id === settings.selectedVoiceId;
+                  const isPreviewing = previewingVoiceId === voice.id;
+                  return (
+                    <View
+                      key={voice.id}
                       style={[
-                        styles.previewBtn,
-                        isPreviewing && styles.previewBtnActive,
+                        styles.voiceOption,
+                        isSelected && styles.voiceOptionSelected,
                       ]}
                     >
-                      {isPreviewing ? (
-                        <Volume2 size={16} color={COLORS.emerald} strokeWidth={2} />
-                      ) : (
-                        <Play size={14} color={COLORS.textSecondary} strokeWidth={2} />
-                      )}
-                    </Pressable>
-                  </View>
-                );
-              })}
-            </View>
+                      <Pressable
+                        onPress={() => onUpdateSettings({ selectedVoiceId: voice.id })}
+                        style={styles.voiceOptionMain}
+                      >
+                        <View style={styles.voiceOptionInfo}>
+                          <Text style={styles.voiceOptionName}>{voice.name}</Text>
+                          <Text style={styles.voiceOptionMeta}>
+                            {isPreviewing
+                              ? 'Playing sample…'
+                              : voice.engine === 'kokoro'
+                                ? kokoroReady
+                                  ? 'Kokoro Neural'
+                                  : 'Kokoro Preset · iOS Fallback'
+                                : 'iOS On-Device'}
+                          </Text>
+                        </View>
+                        {isSelected && (
+                          <Check size={16} color={COLORS.emerald} strokeWidth={2.4} />
+                        )}
+                      </Pressable>
+
+                      <Pressable
+                        onPress={() => onPreviewVoice(voice)}
+                        style={[
+                          styles.previewBtn,
+                          isPreviewing && styles.previewBtnActive,
+                        ]}
+                      >
+                        {isPreviewing ? (
+                          <Volume2 size={16} color={COLORS.emerald} strokeWidth={2} />
+                        ) : (
+                          <Play size={14} color={COLORS.textSecondary} strokeWidth={2} />
+                        )}
+                      </Pressable>
+                    </View>
+                  );
+                })}
+              </View>
+            </ScrollView>
           </Pressable>
         </Pressable>
       </Modal>
@@ -585,13 +746,26 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   statusDot: {
-    width: 6,
-    height: 6,
-    borderRadius: 3,
+    width: 7,
+    height: 7,
+    borderRadius: 3.5,
   },
   statusLabel: {
     fontSize: 11,
-    flexShrink: 1,
+    flex: 1,
+  },
+  errorBox: {
+    marginTop: 8,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: 'rgba(239,68,68,0.35)',
+    backgroundColor: 'rgba(239,68,68,0.08)',
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+  },
+  errorBoxText: {
+    fontSize: 11,
+    color: COLORS.danger,
   },
   ramWrap: {
     marginTop: 10,
@@ -622,22 +796,140 @@ const styles = StyleSheet.create({
     height: '100%',
     borderRadius: 999,
   },
-  importBtn: {
+  gpuRow: {
+    marginTop: 10,
+    gap: 6,
+  },
+  gpuLabel: {
+    fontSize: 10.5,
+    color: COLORS.textSubtle,
+  },
+  gpuPills: {
+    flexDirection: 'row',
+    gap: 6,
+  },
+  gpuPill: {
+    flex: 1,
+    minHeight: 28,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    backgroundColor: COLORS.bg,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  gpuPillActive: {
+    borderColor: 'rgba(16,185,129,0.5)',
+    backgroundColor: 'rgba(16,185,129,0.12)',
+  },
+  gpuPillText: {
+    fontSize: 10.5,
+    color: COLORS.textMuted,
+    fontWeight: '500',
+  },
+  gpuPillTextActive: {
+    color: COLORS.emerald,
+    fontWeight: '600',
+  },
+  modelActionsRow: {
     marginTop: 12,
+    flexDirection: 'row',
+    gap: 8,
+  },
+  flex1: {
+    flex: 1,
+  },
+  importBtn: {
     minHeight: 40,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 8,
+    gap: 6,
     borderRadius: 12,
     borderWidth: 1,
     borderColor: COLORS.borderSubtle,
     backgroundColor: COLORS.bg,
+    paddingHorizontal: 10,
   },
   importBtnText: {
     fontSize: 12,
     fontWeight: '500',
     color: COLORS.textPrimary,
+  },
+  retryBtn: {
+    minHeight: 40,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: 'rgba(16,185,129,0.5)',
+    backgroundColor: 'rgba(16,185,129,0.12)',
+    paddingHorizontal: 10,
+  },
+  retryBtnText: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: COLORS.emerald,
+  },
+  testBtn: {
+    minHeight: 40,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+    borderRadius: 12,
+    backgroundColor: COLORS.emerald,
+    paddingHorizontal: 10,
+  },
+  testBtnText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: COLORS.bg,
+  },
+  unloadBtn: {
+    minHeight: 40,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: COLORS.borderSubtle,
+    backgroundColor: COLORS.bg,
+    paddingHorizontal: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  unloadBtnText: {
+    fontSize: 12,
+    fontWeight: '500',
+    color: COLORS.textMuted,
+  },
+  disabled: {
+    opacity: 0.45,
+  },
+  testResultBox: {
+    marginTop: 10,
+    borderRadius: 10,
+    borderWidth: 1,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    gap: 2,
+  },
+  testOk: {
+    borderColor: 'rgba(16,185,129,0.35)',
+    backgroundColor: 'rgba(16,185,129,0.08)',
+  },
+  testErr: {
+    borderColor: 'rgba(239,68,68,0.35)',
+    backgroundColor: 'rgba(239,68,68,0.08)',
+  },
+  testMetric: {
+    fontSize: 10.5,
+    fontWeight: '600',
+    color: COLORS.emerald,
+  },
+  testReply: {
+    fontSize: 11.5,
+    color: COLORS.textSecondary,
   },
   pickerPanel: {
     marginTop: 8,
@@ -718,6 +1010,11 @@ const styles = StyleSheet.create({
     color: COLORS.textSecondary,
   },
   voiceSubLabel: {
+    fontSize: 10.5,
+    color: COLORS.textSubtle,
+  },
+  kokoroHint: {
+    marginTop: 6,
     fontSize: 10.5,
     color: COLORS.textSubtle,
   },
@@ -891,7 +1188,7 @@ const styles = StyleSheet.create({
   errorText: {
     marginTop: 6,
     fontSize: 11,
-    color: COLORS.amber,
+    color: COLORS.coolWarn,
   },
   modalBackdrop: {
     flex: 1,
@@ -899,6 +1196,7 @@ const styles = StyleSheet.create({
     justifyContent: 'flex-end',
   },
   sheet: {
+    maxHeight: '72%',
     borderTopLeftRadius: 24,
     borderTopRightRadius: 24,
     borderTopWidth: 1,
@@ -938,6 +1236,9 @@ const styles = StyleSheet.create({
     borderRadius: 20,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  voiceScroll: {
+    maxHeight: 340,
   },
   voiceList: {
     gap: 8,

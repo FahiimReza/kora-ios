@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   Pressable,
   ScrollView,
@@ -13,11 +13,13 @@ import {
   MoreHorizontal,
   Pencil,
   Play,
+  Sparkles,
   Trash2,
   X,
 } from 'lucide-react-native';
 import {
   getProactivePriorityCopy,
+  isTimelineNoise,
   validateMemoryEdit,
   type AgentStore,
   type MemoryItem,
@@ -29,6 +31,8 @@ interface MemoryScreenProps {
   onFocusItem: (itemId: string) => void;
   onUpdateItem: (itemId: string, patch: { title: string; countdownLabel: string }) => void;
   onForgetItem: (itemId: string) => void;
+  onDeleteTimelineEntry: (entryId: string) => void;
+  onClearNoiseTimeline: () => void;
   onTellSomethingNew: () => void;
   onReturnToAgent: () => void;
 }
@@ -42,6 +46,8 @@ export function MemoryScreen({
   onFocusItem,
   onUpdateItem,
   onForgetItem,
+  onDeleteTimelineEntry,
+  onClearNoiseTimeline,
   onTellSomethingNew,
   onReturnToAgent,
 }: MemoryScreenProps) {
@@ -51,7 +57,11 @@ export function MemoryScreen({
   const [editCountdown, setEditCountdown] = useState('');
   const [editError, setEditError] = useState<string | null>(null);
 
-  const priority = getProactivePriorityCopy(store);
+  const priority = useMemo(() => getProactivePriorityCopy(store), [store]);
+  const noiseCount = useMemo(
+    () => store.spokenTimeline.filter((entry) => isTimelineNoise(entry.summary)).length,
+    [store.spokenTimeline]
+  );
 
   const startEditing = (item: MemoryItem) => {
     setOpenMenuId(null);
@@ -90,7 +100,7 @@ export function MemoryScreen({
         {/* Header */}
         <View style={styles.header}>
           <Text style={styles.title}>What I Remember</Text>
-          <Text style={styles.subtitle}>Updated automatically from your voice chats.</Text>
+          <Text style={styles.subtitle}>Saved locally in SQLite · casual chat is ignored.</Text>
         </View>
 
         {/* 1. Proactive Focus Card */}
@@ -117,30 +127,56 @@ export function MemoryScreen({
 
         {/* 2. Today's Spoken Timeline */}
         <View style={styles.section}>
-          <Text style={styles.sectionTitle}>Today&apos;s Spoken Timeline</Text>
-          <View style={styles.timelineCard}>
-            {store.spokenTimeline.map((entry, idx) => {
-              const isLast = idx === store.spokenTimeline.length - 1;
-              return (
-                <View key={entry.id} style={styles.timelineRow}>
-                  <View style={styles.timelineRail}>
-                    <View
-                      style={[
-                        styles.timelineDot,
-                        { backgroundColor: isLast ? COLORS.emerald : COLORS.timelineDot },
-                      ]}
-                    />
-                    {!isLast && <View style={styles.timelineLine} />}
-                  </View>
-                  <Text style={styles.timelineTime}>{entry.timeLabel}</Text>
-                  <Text style={styles.timelineSummary}>
-                    <Text style={styles.timelineDash}>— </Text>
-                    {entry.summary}
-                  </Text>
-                </View>
-              );
-            })}
+          <View style={styles.sectionHeaderRow}>
+            <Text style={styles.sectionTitle}>Today&apos;s Spoken Timeline</Text>
+            {noiseCount > 0 && (
+              <Pressable onPress={onClearNoiseTimeline} style={styles.cleanupBtn}>
+                <Sparkles size={11} color={COLORS.emerald} strokeWidth={2} />
+                <Text style={styles.cleanupBtnText}>Clear noise ({noiseCount})</Text>
+              </Pressable>
+            )}
           </View>
+
+          {store.spokenTimeline.length === 0 ? (
+            <View style={styles.emptyCard}>
+              <Text style={styles.emptyTitle}>No activities logged yet.</Text>
+              <Text style={styles.emptySubtitle}>
+                Say &ldquo;Log finished chapter 3&rdquo; to add an entry.
+              </Text>
+            </View>
+          ) : (
+            <View style={styles.timelineCard}>
+              {store.spokenTimeline.map((entry, idx) => {
+                const isLast = idx === store.spokenTimeline.length - 1;
+                return (
+                  <View key={entry.id} style={styles.timelineRow}>
+                    <View style={styles.timelineRail}>
+                      <View
+                        style={[
+                          styles.timelineDot,
+                          { backgroundColor: isLast ? COLORS.emerald : COLORS.timelineDot },
+                        ]}
+                      />
+                      {!isLast && <View style={styles.timelineLine} />}
+                    </View>
+                    <Text style={styles.timelineTime}>{entry.timeLabel}</Text>
+                    <Text style={styles.timelineSummary}>
+                      <Text style={styles.timelineDash}>— </Text>
+                      {entry.summary}
+                    </Text>
+                    <Pressable
+                      onPress={() => onDeleteTimelineEntry(entry.id)}
+                      accessibilityLabel={`Delete timeline entry ${entry.summary}`}
+                      hitSlop={8}
+                      style={styles.timelineDeleteBtn}
+                    >
+                      <Trash2 size={13} color={COLORS.textSubtle} strokeWidth={1.75} />
+                    </Pressable>
+                  </View>
+                );
+              })}
+            </View>
+          )}
         </View>
 
         {/* 3. Captured Deadlines & Exams */}
@@ -281,8 +317,8 @@ export function MemoryScreen({
                           }}
                           style={styles.actionBtn}
                         >
-                          <Trash2 size={12} color={COLORS.textMuted} strokeWidth={1.85} />
-                          <Text style={[styles.actionText, { color: COLORS.textMuted }]}>
+                          <Trash2 size={12} color={COLORS.danger} strokeWidth={1.85} />
+                          <Text style={[styles.actionText, { color: COLORS.danger }]}>
                             Delete
                           </Text>
                         </Pressable>
@@ -342,7 +378,7 @@ const styles = StyleSheet.create({
     borderRadius: 18,
     borderWidth: 1,
     borderColor: 'rgba(16,185,129,0.28)',
-    backgroundColor: '#07140F',
+    backgroundColor: '#06120D',
     paddingHorizontal: 16,
     paddingVertical: 14,
   },
@@ -385,7 +421,7 @@ const styles = StyleSheet.create({
   },
   sectionHeaderRow: {
     flexDirection: 'row',
-    alignItems: 'baseline',
+    alignItems: 'center',
     justifyContent: 'space-between',
     marginBottom: 8,
     paddingHorizontal: 2,
@@ -394,8 +430,22 @@ const styles = StyleSheet.create({
     fontSize: 12.5,
     fontWeight: '600',
     color: COLORS.textSecondary,
-    marginBottom: 8,
-    paddingHorizontal: 2,
+  },
+  cleanupBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: 'rgba(16,185,129,0.35)',
+    backgroundColor: 'rgba(16,185,129,0.1)',
+    paddingHorizontal: 9,
+    paddingVertical: 3,
+  },
+  cleanupBtnText: {
+    fontSize: 10.5,
+    fontWeight: '600',
+    color: COLORS.emerald,
   },
   savedCount: {
     fontSize: 11,
@@ -406,14 +456,14 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: COLORS.border,
     backgroundColor: COLORS.surface,
-    paddingHorizontal: 16,
+    paddingHorizontal: 14,
     paddingVertical: 12,
     gap: 10,
   },
   timelineRow: {
     flexDirection: 'row',
     alignItems: 'flex-start',
-    gap: 10,
+    gap: 8,
   },
   timelineRail: {
     width: 10,
@@ -432,7 +482,7 @@ const styles = StyleSheet.create({
     backgroundColor: COLORS.border,
   },
   timelineTime: {
-    width: 64,
+    width: 62,
     fontSize: 11,
     color: COLORS.textSubtle,
     paddingTop: 1,
@@ -445,6 +495,10 @@ const styles = StyleSheet.create({
   },
   timelineDash: {
     color: '#52525B',
+  },
+  timelineDeleteBtn: {
+    padding: 4,
+    marginTop: -2,
   },
   emptyCard: {
     borderRadius: 18,
@@ -607,7 +661,7 @@ const styles = StyleSheet.create({
   },
   errorText: {
     fontSize: 11,
-    color: COLORS.amber,
+    color: COLORS.coolWarn,
   },
   fab: {
     position: 'absolute',

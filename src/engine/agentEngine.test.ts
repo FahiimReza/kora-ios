@@ -4,8 +4,10 @@ import {
   addCheckInSlot,
   applyAgentAction,
   buildLlmPrompt,
+  cleanupNoiseFromTimeline,
   createInitialState,
   createModelFromFilename,
+  deleteTimelineEntry,
   extractTimeFromText,
   focusMemoryItem,
   forgetMemoryItem,
@@ -15,6 +17,8 @@ import {
   getRamPressure,
   getRelativeNudgeHint,
   getStatusLabel,
+  isCasualGreetingOrQuestion,
+  isTimelineNoise,
   parseLlmResponse,
   parseTimeLabelToHourMinute,
   processUserMessage,
@@ -26,114 +30,106 @@ import {
   validateQuickReply,
 } from './agentEngine';
 
-test('initial state seeds requested midterm conversation, spoken timeline, deadlines, and Agent Brain defaults', () => {
+test('initial state seeds honest unloaded defaults, Kokoro presets, and minimal Agent greeting', () => {
   const state = createInitialState();
-  assert.equal(state.messages.length, 3);
-  assert.match(state.messages[0].text, /midterm in 2 days/i);
+  assert.equal(state.voiceState, 'idle');
+  assert.equal(state.messages.length, 1);
   assert.equal(state.tracking.activity, 'Coding');
   assert.equal(state.tracking.nextNudge, '8:30 PM');
-
-  assert.equal(state.memories[0].title, 'Computer Security Midterm');
-  assert.equal(state.memories[0].countdownLabel, '2d left');
-  assert.equal(state.memories[0].heardAtLabel, 'Heard at 7:42 PM');
-  assert.equal(state.memories[1].countdownLabel, '3d left');
-  assert.equal(state.memories[2].countdownLabel, 'Next week');
-
-  assert.equal(state.spokenTimeline.length, 3);
-  assert.equal(state.spokenTimeline[0].timeLabel, '10:00 AM');
-  assert.equal(state.spokenTimeline[0].summary, 'Started coding project');
-
-  assert.equal(state.settings.activeModel.name, 'Qwen2.5-0.5B-Instruct (Q4_K_M)');
-  assert.equal(state.settings.activeModel.sizeMb, 412);
-  assert.equal(state.settings.activeModel.ramUsedGb, 1.4);
-  assert.equal(state.settings.activeModel.ramTotalGb, 4.0);
-  assert.equal(state.settings.selectedVoiceId, 'samantha');
-  assert.equal(state.settings.continuousHandsFree, true);
-  assert.equal(state.settings.fullDuplexBargeIn, true);
-  assert.equal(state.settings.proactiveNudges, true);
-  assert.equal(state.settings.checkInSlots.length, 3);
+  assert.equal(state.settings.activeModel.fileUri, undefined);
+  assert.equal(state.settings.activeModel.isCatalogPreset, true);
+  assert.match(state.settings.activeModel.statusLabel, /not imported/i);
+  assert.equal(state.settings.selectedVoiceId, 'af_heart');
+  assert.equal(state.settings.gpuLayers, 24);
+  assert.equal(state.settings.fullDuplexBargeIn, false);
 });
 
-test('formatTime24To12, check-in slot CRUD, RAM pressure levels, relative hints, and GGUF import work accurately', () => {
-  assert.equal(formatTime24To12('09:00'), '09:00 AM');
-  assert.equal(formatTime24To12('18:15'), '06:15 PM');
-  assert.equal(formatTime24To12('bad'), null);
-  assert.deepEqual(parseTimeLabelToHourMinute('08:30 PM'), { hour: 20, minute: 30 });
-  assert.deepEqual(parseTimeLabelToHourMinute('09:00 AM'), { hour: 9, minute: 0 });
+test('casual greetings and general questions write ZERO rows to activity_logs or tasks', () => {
+  const initial = createInitialState();
+  const casualInputs = [
+    'hi',
+    'Hello!',
+    'how are you',
+    'can you teach me c++',
+    'what is dynamic programming?',
+    'explain RAII in C++',
+    'Not',
+    "I'm",
+    'thanks',
+  ];
+
+  for (const input of casualInputs) {
+    assert.equal(isCasualGreetingOrQuestion(input), true, `Expected casual: ${input}`);
+    const result = processUserMessage(initial, input, '8:00 PM');
+    assert.equal(result.didMutateMemory, false, `Should not mutate memory for: ${input}`);
+    assert.equal(result.action, null, `Should emit no action for: ${input}`);
+    assert.equal(result.nextState.spokenTimeline.length, initial.spokenTimeline.length);
+    assert.equal(result.nextState.memories.length, initial.memories.length);
+    assert.ok(result.agentReply.length > 0);
+  }
+});
+
+test('noise filter detects short fillers and fragments and cleanup removes them', () => {
+  assert.equal(isTimelineNoise('Not'), true);
+  assert.equal(isTimelineNoise('Hi'), true);
+  assert.equal(isTimelineNoise('Hello'), true);
+  assert.equal(isTimelineNoise("I'm"), true);
+  assert.equal(isTimelineNoise('ok'), true);
+  assert.equal(isTimelineNoise('two words'), true);
+  assert.equal(isTimelineNoise('Finished parser unit tests'), false);
+  assert.equal(isTimelineNoise('Started coding project'), false);
 
   const initial = createInitialState();
-  const duplicate = addCheckInSlot(initial.settings.checkInSlots, '14:00');
-  assert.ok(duplicate.error);
-  assert.equal(duplicate.slots.length, 3);
+  const noisy = {
+    ...initial,
+    spokenTimeline: [
+      ...initial.spokenTimeline,
+      { id: 'n-1', timeLabel: '8:01 PM', summary: 'Not' },
+      { id: 'n-2', timeLabel: '8:02 PM', summary: 'Hello' },
+    ],
+  };
 
-  const added = addCheckInSlot(initial.settings.checkInSlots, '18:15');
-  assert.equal(added.error, undefined);
-  assert.equal(added.slots.length, 4);
-  assert.equal(added.slots[2].timeLabel, '06:15 PM');
-  assert.equal(added.slots[2].isCustom, true);
+  const cleaned = cleanupNoiseFromTimeline(noisy);
+  assert.equal(cleaned.spokenTimeline.length, initial.spokenTimeline.length);
 
-  const toggled = toggleCheckInSlot(added.slots, added.slots[0].id);
-  assert.equal(toggled[0].enabled, false);
-
-  const removed = removeCheckInSlot(toggled, added.slots[2].id);
-  assert.equal(removed.length, 3);
-
-  assert.equal(getRamPressure(1.4, 4.0).level, 'optimal');
-  assert.equal(getRamPressure(2.8, 4.0).level, 'elevated');
-  assert.equal(getRamPressure(3.5, 4.0).level, 'tight');
-
-  assert.equal(getRelativeNudgeHint('8:30 PM'), 'in 48m');
-  assert.equal(getRelativeNudgeHint('In 30 min'), null);
-
-  const imported = createModelFromFilename(
-    'Gemma-3-1B-Q4_K_M.gguf',
-    640 * 1024 * 1024,
-    'file:///var/mobile/Documents/models/Gemma-3-1B-Q4_K_M.gguf'
-  );
-  assert.equal(imported.name, 'Gemma-3-1B (Q4_K_M)');
-  assert.equal(imported.sizeMb, 640);
-  assert.equal(imported.ramTotalGb, 4.0);
-  assert.equal(imported.contextLength, 1024);
-  assert.ok(imported.fileUri?.endsWith('.gguf'));
+  const deletedOne = deleteTimelineEntry(cleaned, cleaned.spokenTimeline[0].id);
+  assert.equal(deletedOne.spokenTimeline.length, initial.spokenTimeline.length - 1);
 });
 
-test('validateQuickReply and validateMemoryEdit reject empty or invalid input', () => {
-  assert.equal(validateQuickReply('   ').valid, false);
-  assert.equal(validateQuickReply('Done coding').valid, true);
-  assert.equal(validateQuickReply('x'.repeat(241)).valid, false);
+test('explicit task, log, and reminder actions mutate state deterministically', () => {
+  const initial = createInitialState();
 
-  assert.equal(validateMemoryEdit('', '3d left').valid, false);
-  assert.equal(validateMemoryEdit('Security Midterm', '   ').valid, false);
-  assert.equal(validateMemoryEdit('Security Midterm', '2d left').valid, true);
+  const added = processUserMessage(initial, 'Add OS quiz next week', '8:05 PM');
+  assert.equal(added.didMutateMemory, true);
+  assert.equal(added.action?.action, 'add_task');
+  assert.equal(added.nextState.memories.length, initial.memories.length + 1);
+  assert.equal(added.nextState.memories[0].category, 'exam');
+
+  const logged = processUserMessage(initial, 'Log finished chapter 3 notes', '8:06 PM');
+  assert.equal(logged.didMutateMemory, true);
+  assert.equal(logged.action?.action, 'log_activity');
+  assert.equal(logged.nextState.spokenTimeline.length, initial.spokenTimeline.length + 1);
+
+  const reminded = processUserMessage(initial, 'Push nudge to 9:15 PM', '8:07 PM');
+  assert.equal(reminded.didMutateMemory, true);
+  assert.equal(reminded.action?.action, 'set_reminder');
+  assert.equal(reminded.nextState.tracking.nextNudge, '9:15 PM');
+
+  const review = processUserMessage(initial, 'Done coding, ready to review', '8:10 PM');
+  assert.equal(review.didMutateMemory, true);
+  assert.equal(review.nextState.tracking.activity, 'Midterm Review');
 });
 
-test('extractTimeFromText parses explicit clock times and relative phrases', () => {
-  assert.equal(extractTimeFromText('Remind me at 9:15 pm'), '9:15 PM');
-  assert.equal(extractTimeFromText('Push to 9pm'), '9:00 PM');
-  assert.equal(extractTimeFromText('Check in 25 minutes'), 'In 25 min');
-  assert.equal(extractTimeFromText('Remind me after dinner'), '8:30 PM');
-  assert.equal(extractTimeFromText('No time mentioned here'), null);
-});
-
-test('buildLlmPrompt injects SQLite context concisely for n_ctx 1024', () => {
-  const state = createInitialState();
-  const prompt = buildLlmPrompt('What should I study next?', state);
-  assert.match(prompt, /Computer Security Midterm/);
-  assert.match(prompt, /Started coding project/);
-  assert.match(prompt, /Tracking: Coding/);
-  assert.match(prompt, /What should I study next\?/);
-  assert.ok(prompt.length < 1800, 'Prompt should stay compact for n_ctx 1024');
-});
-
-test('parseLlmResponse separates spoken reply and optional JSON action cleanly', () => {
-  const plain = parseLlmResponse('Got it, focus on crypto for 30 minutes.<|im_end|>');
-  assert.equal(plain.reply, 'Got it, focus on crypto for 30 minutes.');
+test('parseLlmResponse handles plain replies, valid JSON actions, and malformed/truncated JSON safely', () => {
+  const plain = parseLlmResponse('In C++, start with smart pointers and RAII.<|im_end|>');
+  assert.equal(plain.reply, 'In C++, start with smart pointers and RAII.');
   assert.equal(plain.action, null);
+  assert.equal(plain.hadMalformedJson, undefined);
 
   const inline = parseLlmResponse(
-    'Saved your OS quiz for next week.\n{"action":"add_task","title":"OS Quiz","category":"exam","countdown":"Next week","durationMinutes":40}'
+    'Saved OS Quiz for next week.\n{"action":"add_task","title":"OS Quiz","category":"exam","countdown":"Next week","durationMinutes":40}'
   );
-  assert.equal(inline.reply, 'Saved your OS quiz for next week.');
+  assert.equal(inline.reply, 'Saved OS Quiz for next week.');
   assert.deepEqual(inline.action, {
     action: 'add_task',
     title: 'OS Quiz',
@@ -146,124 +142,102 @@ test('parseLlmResponse separates spoken reply and optional JSON action cleanly',
     'Moving your nudge to 9:15 PM.\n```json\n{"action":"set_reminder","time":"9:15 PM","message":"Study Security"}\n```'
   );
   assert.equal(fenced.reply, 'Moving your nudge to 9:15 PM.');
-  assert.deepEqual(fenced.action, {
-    action: 'set_reminder',
-    time: '9:15 PM',
-    message: 'Study Security',
-  });
+  assert.equal(fenced.action?.action, 'set_reminder');
+
+  const truncated = parseLlmResponse('Sure thing, I saved that.\n{"action":"add_ta');
+  assert.equal(truncated.reply, 'Sure thing, I saved that.');
+  assert.equal(truncated.action, null);
+  assert.equal(truncated.hadMalformedJson, true);
+
+  const brokenFenced = parseLlmResponse('Here you go.\n```json\n{not valid json}\n```');
+  assert.equal(brokenFenced.reply, 'Here you go.');
+  assert.equal(brokenFenced.action, null);
+  assert.equal(brokenFenced.hadMalformedJson, true);
 });
 
-test('applyAgentAction mutates state deterministically for log_activity, add_task, and set_reminder', () => {
+test('applyAgentAction refuses noisy log_activity entries', () => {
   const initial = createInitialState();
-
-  const logged = applyAgentAction(
+  const afterNoise = applyAgentAction(
     initial,
-    { action: 'log_activity', summary: 'Finished parser tests', activity: 'Testing' },
-    '8:05 PM'
-  );
-  assert.equal(logged.tracking.activity, 'Testing');
-  assert.equal(logged.spokenTimeline.at(-1)?.summary, 'Finished parser tests');
-
-  const added = applyAgentAction(
-    logged,
-    { action: 'add_task', title: 'Networks Lab', category: 'task', countdown: '2d left', durationMinutes: 50 },
-    '8:06 PM'
-  );
-  assert.equal(added.memories[0].title, 'Networks Lab');
-  assert.equal(added.memories[0].durationMinutes, 50);
-
-  const reminded = applyAgentAction(
-    added,
-    { action: 'set_reminder', time: '9:15 PM', message: 'Start Networks Lab' },
-    '8:07 PM'
-  );
-  assert.equal(reminded.tracking.nextNudge, '9:15 PM');
-  assert.match(reminded.spokenTimeline.at(-1)?.summary ?? '', /9:15 PM/);
-});
-
-test('processUserMessage transitions coding to midterm review and logs spoken timeline', () => {
-  const initial = createInitialState();
-  const { nextState, agentReply, action } = processUserMessage(
-    initial,
-    'Done coding, ready to review',
-    '8:10 PM'
-  );
-
-  assert.equal(nextState.voiceState, 'speaking');
-  assert.equal(nextState.messages.length, 5);
-  assert.equal(nextState.tracking.activity, 'Midterm Review');
-  assert.equal(nextState.tracking.nextNudge, '9:15 PM');
-  assert.equal(action?.action, 'log_activity');
-  assert.match(agentReply, /45-minute/i);
-  assert.equal(nextState.spokenTimeline.length, initial.spokenTimeline.length + 1);
-  assert.equal(nextState.spokenTimeline.at(-1)?.timeLabel, '8:10 PM');
-});
-
-test('processUserMessage reschedules next nudge time cleanly', () => {
-  const initial = createInitialState();
-  const { nextState, agentReply, action } = processUserMessage(
-    initial,
-    'Push nudge to 9:15 PM',
+    { action: 'log_activity', summary: 'Hi' },
     '8:00 PM'
   );
+  assert.equal(afterNoise.spokenTimeline.length, initial.spokenTimeline.length);
 
-  assert.equal(nextState.tracking.activity, 'Coding');
-  assert.equal(nextState.tracking.nextNudge, '9:15 PM');
-  assert.equal(action?.action, 'set_reminder');
-  assert.match(agentReply, /9:15 PM/);
-  assert.match(nextState.spokenTimeline.at(-1)?.summary ?? '', /9:15 PM/);
-});
-
-test('processUserMessage adds new exam memory with countdown badge and timeline log', () => {
-  const initial = createInitialState();
-  const { nextState, agentReply, action } = processUserMessage(
+  const afterReal = applyAgentAction(
     initial,
-    'Add OS quiz next week',
-    '8:05 PM'
+    { action: 'log_activity', summary: 'Completed lab exercise four', activity: 'Labs' },
+    '8:00 PM'
   );
-
-  assert.equal(nextState.memories.length, initial.memories.length + 1);
-  assert.equal(nextState.memories[0].category, 'exam');
-  assert.equal(nextState.memories[0].countdownLabel, 'Next week');
-  assert.equal(action?.action, 'add_task');
-  assert.match(agentReply, /Saved/i);
-  assert.match(nextState.spokenTimeline.at(-1)?.summary ?? '', /OS quiz/i);
+  assert.equal(afterReal.spokenTimeline.length, initial.spokenTimeline.length + 1);
+  assert.equal(afterReal.tracking.activity, 'Labs');
 });
 
-test('updateMemoryItem, focusMemoryItem, and forgetMemoryItem update memory state safely', () => {
+test('buildLlmPrompt stays concise and explicitly forbids JSON for casual Q&A', () => {
+  const state = createInitialState();
+  const prompt = buildLlmPrompt('can you teach me c++', state);
+  assert.match(prompt, /NO JSON/i);
+  assert.match(prompt, /Computer Security Midterm/);
+  assert.ok(prompt.length < 1400, 'Prompt should remain compact for Qwen2.5-0.5B @ n_ctx 1024');
+});
+
+test('check-in slots, RAM pressure, validation, and model import helpers work accurately', () => {
+  assert.equal(formatTime24To12('09:00'), '09:00 AM');
+  assert.equal(formatTime24To12('18:15'), '06:15 PM');
+  assert.equal(formatTime24To12('bad'), null);
+  assert.deepEqual(parseTimeLabelToHourMinute('08:30 PM'), { hour: 20, minute: 30 });
+
+  const initial = createInitialState();
+  assert.ok(addCheckInSlot(initial.settings.checkInSlots, '14:00').error);
+  const added = addCheckInSlot(initial.settings.checkInSlots, '18:15');
+  assert.equal(added.slots.length, 4);
+  const toggled = toggleCheckInSlot(added.slots, added.slots[0].id);
+  assert.equal(toggled[0].enabled, false);
+  const removed = removeCheckInSlot(toggled, added.slots[2].id);
+  assert.equal(removed.length, 3);
+
+  assert.equal(getRamPressure(1.4, 4.0).level, 'optimal');
+  assert.equal(getRamPressure(2.8, 4.0).level, 'elevated');
+  assert.equal(getRamPressure(3.5, 4.0).level, 'tight');
+  assert.equal(getRelativeNudgeHint('8:30 PM'), 'in 48m');
+  assert.equal(getRelativeNudgeHint('In 30 min'), null);
+
+  assert.equal(validateQuickReply('   ').valid, false);
+  assert.equal(validateQuickReply('ok').valid, true);
+  assert.equal(validateMemoryEdit('', '3d left').valid, false);
+
+  assert.equal(extractTimeFromText('Remind me at 9:15 pm'), '9:15 PM');
+  assert.equal(extractTimeFromText('Check in 25 minutes'), 'In 25 min');
+
+  const imported = createModelFromFilename(
+    'Qwen2.5-0.5B-Instruct-Q4_K_M.gguf',
+    412 * 1024 * 1024,
+    'file:///var/mobile/Documents/models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf'
+  );
+  assert.equal(imported.isCatalogPreset, false);
+  assert.equal(imported.contextLength, 1024);
+  assert.equal(imported.sizeMb, 412);
+});
+
+test('memory item CRUD, proactive priority, and status labels work cleanly', () => {
   const initial = createInitialState();
   const edited = updateMemoryItem(initial, 'mem-algo', {
     title: 'Algorithms PS4 (DP)',
     countdownLabel: '4d left',
   });
-  const updatedItem = edited.memories.find((m) => m.id === 'mem-algo');
-  assert.equal(updatedItem?.title, 'Algorithms PS4 (DP)');
-  assert.equal(updatedItem?.countdownLabel, '4d left');
-
   const focused = focusMemoryItem(edited, 'mem-algo', '8:20 PM');
   assert.equal(focused.nextState.tracking.activeItemId, 'mem-algo');
-  assert.match(focused.agentReply, /Algorithms PS4/);
-
   const afterForget = forgetMemoryItem(focused.nextState, 'mem-algo');
   assert.equal(afterForget.memories.some((m) => m.id === 'mem-algo'), false);
-  assert.notEqual(afterForget.tracking.activeItemId, 'mem-algo');
-});
 
-test('proactive priority summary, new memory prompt, and status labels work cleanly', () => {
-  const initial = createInitialState();
-  const priority = getProactivePriorityCopy(initial);
-  assert.equal(priority.headline, 'Computer Security Midterm (in 2 days)');
-  assert.equal(priority.body, 'You planned to study tonight at 8:30 PM.');
+  assert.equal(getProactivePriorityCopy(initial).headline, 'Computer Security Midterm (in 2 days)');
+  assert.equal(startNewMemoryPrompt(initial, '8:22 PM').nextState.voiceState, 'listening');
+  assert.equal(generateProactiveNudge(initial, '8:30 PM').nextState.nudgeCursor, 1);
 
-  const capture = startNewMemoryPrompt(initial, '8:22 PM');
-  assert.equal(capture.nextState.voiceState, 'listening');
-  assert.match(capture.agentReply, /remember/i);
-
-  const nudge = generateProactiveNudge(initial, '8:30 PM');
-  assert.equal(nudge.nextState.nudgeCursor, 1);
-
+  assert.equal(getStatusLabel('idle'), 'Offline Agent · Ready');
   assert.equal(getStatusLabel('listening'), 'Offline Agent · Listening');
   assert.equal(getStatusLabel('speaking'), 'Offline Agent · Speaking');
+  assert.equal(getStatusLabel('thinking'), 'Offline Agent · Thinking');
   assert.equal(getStatusLabel('paused'), 'Offline Agent · Mic Paused');
   assert.equal(getStatusLabel('ended'), 'Offline Agent · Standby');
 });

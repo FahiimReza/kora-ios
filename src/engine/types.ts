@@ -1,13 +1,16 @@
-export type AgentVoiceState = 'listening' | 'speaking' | 'thinking' | 'paused' | 'ended';
+export type AgentVoiceState = 'idle' | 'listening' | 'speaking' | 'thinking' | 'paused' | 'ended';
 
 export type NavTab = 'agent' | 'memory' | 'engine';
 
 export type LlmRuntimeStatus =
   | 'unloaded'
-  | 'loading'
+  | 'importing'
+  | 'initializing'
   | 'loaded'
   | 'background_unloaded'
   | 'error';
+
+export type TtsEngineKind = 'kokoro' | 'ios_speech';
 
 export interface TranscriptMessage {
   id: string;
@@ -58,6 +61,7 @@ export interface LocalModelOption {
   ramTotalGb: number;
   statusLabel: string;
   fileUri?: string;
+  isCatalogPreset?: boolean;
 }
 
 export type RamPressureLevel = 'optimal' | 'elevated' | 'tight';
@@ -68,8 +72,10 @@ export interface VoiceProfile {
   label: string;
   sampleLine: string;
   pitch: number;
+  engine: TtsEngineKind;
   identifier?: string;
   language?: string;
+  kokoroVoiceId?: string;
 }
 
 export interface CheckInSlot {
@@ -88,6 +94,7 @@ export interface EngineSettings {
   proactiveNudges: boolean;
   checkInSlots: CheckInSlot[];
   speakerMuted: boolean;
+  gpuLayers: number;
 }
 
 export interface AgentStore {
@@ -123,10 +130,12 @@ export type AgentAction =
 export interface ParsedLlmResponse {
   reply: string;
   action: AgentAction | null;
+  hadMalformedJson?: boolean;
 }
 
 export interface ProcessReplyResult {
   nextState: AgentStore;
   agentReply: string;
-  action?: AgentAction | null;
+  action: AgentAction | null;
+  didMutateMemory: boolean;
 }

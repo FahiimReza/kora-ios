@@ -1,6 +1,8 @@
 import * as SQLite from 'expo-sqlite';
 import {
   createInitialState,
+  filterNoiseTimelineEntries,
+  isTimelineNoise,
   type AgentStore,
   type CheckInSlot,
   type EngineSettings,
@@ -90,7 +92,6 @@ export async function initDatabase(): Promise<void> {
     );
   `);
 
-  // Seed initial rows only on first run
   const countRow = await db.getFirstAsync<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM tasks;');
   if (!countRow || countRow.cnt === 0) {
     const initializedFlag = await db.getFirstAsync<AppStateRow>(
@@ -129,11 +130,13 @@ export async function loadStoreFromDb(): Promise<AgentStore> {
       stateMap.set(row.key, row.value);
     }
 
-    const spokenTimeline: SpokenLogEntry[] = logRows.map((row) => ({
-      id: row.id,
-      timeLabel: row.time_label,
-      summary: row.summary,
-    }));
+    const spokenTimeline: SpokenLogEntry[] = filterNoiseTimelineEntries(
+      logRows.map((row) => ({
+        id: row.id,
+        timeLabel: row.time_label,
+        summary: row.summary,
+      }))
+    );
 
     const memories: MemoryItem[] = taskRows.map((row) => ({
       id: row.id,
@@ -186,11 +189,11 @@ export async function loadStoreFromDb(): Promise<AgentStore> {
     const nudgeCursor = Number(stateMap.get('nudgeCursor') ?? 0) || 0;
 
     return {
-      voiceState: 'paused',
+      voiceState: 'idle',
       messages: Array.isArray(messages) && messages.length > 0 ? messages : fallback.messages,
       tracking,
       memories,
-      spokenTimeline: spokenTimeline.length > 0 ? spokenTimeline : fallback.spokenTimeline,
+      spokenTimeline,
       dayBlocks: Array.isArray(dayBlocks) && dayBlocks.length > 0 ? dayBlocks : fallback.dayBlocks,
       settings,
       nudgeCursor,
@@ -208,9 +211,10 @@ export async function syncStoreToDb(store: AgentStore): Promise<void> {
     await db.execAsync('BEGIN TRANSACTION;');
     try {
       await db.runAsync('DELETE FROM activity_logs;');
-      const nowBase = Date.now() - store.spokenTimeline.length * 1000;
-      for (let i = 0; i < store.spokenTimeline.length; i++) {
-        const entry = store.spokenTimeline[i];
+      const cleanTimeline = filterNoiseTimelineEntries(store.spokenTimeline);
+      const nowBase = Date.now() - cleanTimeline.length * 1000;
+      for (let i = 0; i < cleanTimeline.length; i++) {
+        const entry = cleanTimeline[i];
         await db.runAsync(
           'INSERT OR REPLACE INTO activity_logs (id, time_label, summary, created_at) VALUES (?, ?, ?, ?);',
           [entry.id, entry.timeLabel, entry.summary, nowBase + i * 1000]
@@ -274,11 +278,17 @@ export async function syncStoreToDb(store: AgentStore): Promise<void> {
 }
 
 export async function insertActivityLog(entry: SpokenLogEntry): Promise<void> {
+  if (isTimelineNoise(entry.summary)) return;
   const db = await getDb();
   await db.runAsync(
     'INSERT OR REPLACE INTO activity_logs (id, time_label, summary, created_at) VALUES (?, ?, ?, ?);',
     [entry.id, entry.timeLabel, entry.summary, Date.now()]
   );
+}
+
+export async function deleteActivityLog(id: string): Promise<void> {
+  const db = await getDb();
+  await db.runAsync('DELETE FROM activity_logs WHERE id = ?;', [id]);
 }
 
 export async function upsertTask(item: MemoryItem): Promise<void> {

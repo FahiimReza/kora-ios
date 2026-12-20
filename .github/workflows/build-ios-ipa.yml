@@ -6,6 +6,10 @@ on:
       - main
   workflow_dispatch:
 
+concurrency:
+  group: ios-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-ios-ipa:
     runs-on: macos-latest
@@ -54,11 +58,12 @@ jobs:
         run: |
           rm -rf Payload OfflineAgent.ipa
           mkdir -p Payload
-          APP_PATH="ios/build/Build/Products/Release-iphoneos/Kora.app"
-          if [ ! -d "$APP_PATH" ]; then
-            echo "Error: Built app not found at $APP_PATH"
+          APP_PATH=$(find ios/build/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -n 1)
+          if [ -z "$APP_PATH" ] || [ ! -d "$APP_PATH" ]; then
+            echo "Error: Built .app not found in ios/build/Build/Products/Release-iphoneos"
             exit 1
           fi
+          echo "Packaging: $APP_PATH"
           cp -R "$APP_PATH" Payload/
           zip -r OfflineAgent.ipa Payload
           ls -lh OfflineAgent.ipa
