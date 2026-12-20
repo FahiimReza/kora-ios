@@ -1,0 +1,17 @@
+export const COLORS = {
+  bg: '#000000',
+  surface: '#0A0A0A',
+  surfaceElevated: '#121212',
+  border: '#1C1C1C',
+  borderSubtle: '#262626',
+  emerald: '#10B981',
+  emeraldLight: '#34D399',
+  emeraldDark: '#059669',
+  textPrimary: '#FFFFFF',
+  textSecondary: '#E4E4E7',
+  textMuted: '#A1A1AA',
+  textSubtle: '#8E8E93',
+  timelineDot: '#3F3F46',
+  amber: '#FBBF24',
+  red: '#F87171',
+} as const;

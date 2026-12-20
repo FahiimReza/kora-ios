@@ -1,0 +1,12 @@
+node_modules/
+.expo/
+ios/
+android/
+dist/
+build/
+Payload/
+*.ipa
+*.xcarchive
+*.log
+.DS_Store
+.env*.local
