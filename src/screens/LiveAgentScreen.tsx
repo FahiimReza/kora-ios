@@ -37,6 +37,7 @@ interface LiveAgentScreenProps {
   llmStatus: LlmRuntimeStatus;
   kokoroReady: boolean;
   livePartialTranscript: string;
+  lastFinalTranscript?: string;
   autoOpenComposerKey?: number;
   onToggleSpeaker: () => void;
   onToggleMicPause: () => void;
@@ -78,6 +79,7 @@ export function LiveAgentScreen({
   llmStatus,
   kokoroReady,
   livePartialTranscript,
+  lastFinalTranscript,
   autoOpenComposerKey = 0,
   onToggleSpeaker,
   onToggleMicPause,
@@ -88,10 +90,18 @@ export function LiveAgentScreen({
   onOpenEngine,
 }: LiveAgentScreenProps) {
   const [composerOpen, setComposerOpen] = useState(autoOpenComposerKey > 0);
+  const [showSttDebug, setShowSttDebug] = useState(false);
   const [draft, setDraft] = useState('');
   const [validationError, setValidationError] = useState<string | null>(null);
   const scrollRef = useRef<ScrollView | null>(null);
   const inputRef = useRef<TextInput | null>(null);
+  const latestFinalCandidateRef = useRef('');
+
+  useEffect(() => {
+    if (livePartialTranscript) {
+      latestFinalCandidateRef.current = livePartialTranscript;
+    }
+  }, [livePartialTranscript]);
 
   const isEnded = store.voiceState === 'ended';
   const isPaused = store.voiceState === 'paused' || store.voiceState === 'idle';
@@ -135,6 +145,13 @@ export function LiveAgentScreen({
   };
 
   const visibleMessages = useMemo(() => store.messages.slice(-4), [store.messages]);
+  const resolvedFinalTranscript = useMemo(() => {
+    if (lastFinalTranscript) return lastFinalTranscript;
+    for (let i = store.messages.length - 1; i >= 0; i -= 1) {
+      if (store.messages[i].speaker === 'user') return store.messages[i].text;
+    }
+    return '';
+  }, [lastFinalTranscript, store.messages]);
   const relativeHint = getRelativeNudgeHint(store.tracking.nextNudge);
 
   const dotColor = isSpeaking
@@ -162,16 +179,47 @@ export function LiveAgentScreen({
             <Text style={styles.statusText}>{getStatusLabel(store.voiceState)}</Text>
           </View>
 
-          <Pressable onPress={onOpenEngine} style={styles.engineMiniBadge}>
-            <Text
-              style={[
-                styles.engineMiniText,
-                llmStatus === 'loaded' && { color: COLORS.emerald },
-              ]}
+          <View style={styles.badgeRow}>
+            <Pressable onPress={onOpenEngine} style={styles.engineMiniBadge}>
+              <Text
+                style={[
+                  styles.engineMiniText,
+                  llmStatus === 'loaded' && { color: COLORS.emerald },
+                ]}
+              >
+                {modelBadge} · {voiceBadge}
+              </Text>
+            </Pressable>
+
+            <Pressable
+              onPress={() => setShowSttDebug((prev) => !prev)}
+              accessibilityRole="button"
+              accessibilityLabel="Toggle STT diagnostic readout"
+              style={[styles.sttDebugToggle, showSttDebug && styles.sttDebugToggleActive]}
             >
-              {modelBadge} · {voiceBadge}
-            </Text>
-          </Pressable>
+              <Text
+                style={[
+                  styles.sttDebugToggleText,
+                  showSttDebug && { color: COLORS.emerald },
+                ]}
+              >
+                STT
+              </Text>
+            </Pressable>
+          </View>
+
+          {showSttDebug && (
+            <View style={styles.sttDebugBox}>
+              <Text style={styles.sttDebugLine} numberOfLines={1}>
+                <Text style={styles.sttDebugKey}>partial: </Text>
+                {livePartialTranscript || '(empty)'}
+              </Text>
+              <Text style={styles.sttDebugLine} numberOfLines={1}>
+                <Text style={styles.sttDebugKey}>final: </Text>
+                {resolvedFinalTranscript || '(none)'}
+              </Text>
+            </View>
+          )}
         </View>
 
         <Pressable
@@ -387,6 +435,11 @@ const styles = StyleSheet.create({
     fontWeight: '500',
     color: COLORS.textSecondary,
   },
+  badgeRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
   engineMiniBadge: {
     alignSelf: 'flex-start',
     paddingHorizontal: 8,
@@ -396,6 +449,40 @@ const styles = StyleSheet.create({
     fontSize: 10.5,
     fontWeight: '500',
     color: COLORS.textSubtle,
+  },
+  sttDebugToggle: {
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 6,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    backgroundColor: COLORS.surface,
+  },
+  sttDebugToggleActive: {
+    borderColor: 'rgba(16,185,129,0.6)',
+  },
+  sttDebugToggleText: {
+    fontSize: 9.5,
+    fontWeight: '600',
+    color: COLORS.textSubtle,
+  },
+  sttDebugBox: {
+    marginTop: 2,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    backgroundColor: COLORS.surface,
+    gap: 2,
+  },
+  sttDebugLine: {
+    fontSize: 10,
+    color: COLORS.textSecondary,
+  },
+  sttDebugKey: {
+    fontWeight: '600',
+    color: COLORS.emerald,
   },
   iconBtn: {
     width: 44,

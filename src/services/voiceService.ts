@@ -18,38 +18,73 @@ export interface VoiceListenerCallbacks {
   onSpeechStart?: () => void;
 }
 
+const SETTLE_DEBOUNCE_MS = 700;
+const SILENCE_FALLBACK_MS = 1350;
+
 class VoiceService {
   private callbacks: VoiceListenerCallbacks | null = null;
   private isListening = false;
   private isSpeaking = false;
-  private latestPartial = '';
+  private candidateTranscriptRef: { current: string } = { current: '' };
+  private lastPartialTranscript = '';
+  private lastFinalTranscript = '';
   private silenceTimer: ReturnType<typeof setTimeout> | null = null;
-  private finalizedForCurrentUtterance = false;
+  private settleTimer: ReturnType<typeof setTimeout> | null = null;
+  private sttTurnId = 0;
+  private activeTurnId: number | null = null;
+  private finalizedTurnId: number | null = null;
   private kokoroReady = false;
   private kokoroStatusReason = 'Kokoro weights not imported. Using iOS offline voices.';
   private speakTurnId = 0;
 
   constructor() {
     Voice.onSpeechStart = () => {
-      if (this.isSpeaking) return;
+      if (this.isSpeaking || this.activeTurnId === null) return;
       this.callbacks?.onSpeechStart?.();
     };
 
     Voice.onSpeechPartialResults = (e: SpeechResultsEvent) => {
-      // Strict turn serialization: ignore mic feedback while TTS is playing
-      if (this.isSpeaking || this.finalizedForCurrentUtterance) return;
+      // Strict turn serialization: ignore mic feedback while TTS is playing or turn is stale
+      const turnId = this.activeTurnId;
+      if (!this.isCurrentTurn(turnId)) return;
+
       const value = e.value?.[0]?.trim();
       if (!value) return;
-      this.latestPartial = value;
-      this.callbacks?.onPartialTranscript(value);
-      this.resetSilenceDebounce();
+
+      const prev = this.candidateTranscriptRef.current;
+      const merged = this.pickCandidate(prev, value);
+      const isFuller = merged.length > prev.length;
+      this.candidateTranscriptRef.current = merged;
+      this.lastPartialTranscript = merged;
+
+      // Partial results are strictly for live UI preview; never commit directly here
+      this.callbacks?.onPartialTranscript(merged);
+
+      if (this.settleTimer) {
+        if (isFuller) {
+          // Fuller transcript arrived for the same turnId — extend the 700ms settle window
+          this.scheduleSettleCommit(turnId);
+        }
+      } else {
+        this.resetSilenceDebounce(turnId);
+      }
     };
 
     Voice.onSpeechResults = (e: SpeechResultsEvent) => {
-      if (this.isSpeaking || this.finalizedForCurrentUtterance) return;
-      const value = e.value?.[0]?.trim() || this.latestPartial;
-      if (!value) return;
-      this.commitUtterance(value);
+      const turnId = this.activeTurnId;
+      if (!this.isCurrentTurn(turnId)) return;
+
+      const value = e.value?.[0]?.trim() || '';
+      const prev = this.candidateTranscriptRef.current;
+      const merged = this.pickCandidate(prev, value);
+      if (!merged) return;
+
+      this.candidateTranscriptRef.current = merged;
+      this.lastPartialTranscript = merged;
+      this.callbacks?.onPartialTranscript(merged);
+
+      // Wait 700ms for any fuller trailing iOS result before dispatching to the agent
+      this.scheduleSettleCommit(turnId);
     };
 
     Voice.onSpeechEnd = () => {
@@ -57,17 +92,23 @@ class VoiceService {
         this.isListening = false;
         return;
       }
-      if (this.latestPartial && !this.finalizedForCurrentUtterance) {
-        this.commitUtterance(this.latestPartial);
+      const turnId = this.activeTurnId;
+      if (!this.isCurrentTurn(turnId)) {
+        this.isListening = false;
+        return;
+      }
+      if (this.candidateTranscriptRef.current) {
+        this.scheduleSettleCommit(turnId);
       } else {
         this.isListening = false;
       }
     };
 
     Voice.onSpeechError = (e: SpeechErrorEvent) => {
-      this.clearSilenceTimer();
+      const turnId = this.activeTurnId;
+      this.clearTimers();
       this.isListening = false;
-      if (this.isSpeaking) return;
+      if (this.isSpeaking || turnId === null || turnId !== this.activeTurnId) return;
       const msg = e.error?.message ?? 'Speech recognition error.';
       if (/no match|no speech|cancelled|canceled|1110/i.test(msg)) {
         return;
@@ -76,12 +117,40 @@ class VoiceService {
     };
   }
 
-  private commitUtterance(text: string) {
-    this.finalizedForCurrentUtterance = true;
-    this.clearSilenceTimer();
-    this.latestPartial = '';
+  private isCurrentTurn(turnId: number | null): turnId is number {
+    return (
+      turnId !== null &&
+      turnId === this.activeTurnId &&
+      turnId !== this.finalizedTurnId &&
+      !this.isSpeaking
+    );
+  }
+
+  private pickCandidate(existing: string, incoming: string): string {
+    const prev = existing.trim();
+    const next = incoming.trim();
+    if (!next) return prev;
+    if (!prev) return next;
+    if (next.length >= prev.length) return next;
+    // Ignore stale shorter prefix regressions from iOS incremental callbacks
+    if (prev.toLowerCase().startsWith(next.toLowerCase())) {
+      return prev;
+    }
+    return next;
+  }
+
+  private commitUtterance(turnId: number, text: string) {
+    if (!this.isCurrentTurn(turnId)) return;
+    const finalText = text.trim();
+    if (!finalText) return;
+
+    this.finalizedTurnId = turnId;
+    this.activeTurnId = null;
+    this.clearTimers();
+    this.candidateTranscriptRef.current = '';
+    this.lastFinalTranscript = finalText;
     this.isListening = false;
-    this.callbacks?.onFinalTranscript(text.trim());
+    this.callbacks?.onFinalTranscript(finalText);
   }
 
   private clearSilenceTimer() {
@@ -91,15 +160,39 @@ class VoiceService {
     }
   }
 
-  private resetSilenceDebounce() {
+  private clearSettleTimer() {
+    if (this.settleTimer) {
+      clearTimeout(this.settleTimer);
+      this.settleTimer = null;
+    }
+  }
+
+  private clearTimers() {
+    this.clearSilenceTimer();
+    this.clearSettleTimer();
+  }
+
+  private scheduleSettleCommit(turnId: number) {
+    this.clearTimers();
+    this.settleTimer = setTimeout(() => {
+      this.settleTimer = null;
+      if (this.isCurrentTurn(turnId) && this.candidateTranscriptRef.current) {
+        const text = this.candidateTranscriptRef.current;
+        this.commitUtterance(turnId, text);
+      }
+    }, SETTLE_DEBOUNCE_MS);
+  }
+
+  private resetSilenceDebounce(turnId: number) {
     this.clearSilenceTimer();
     this.silenceTimer = setTimeout(() => {
-      if (!this.isSpeaking && this.latestPartial && !this.finalizedForCurrentUtterance) {
-        const text = this.latestPartial;
+      this.silenceTimer = null;
+      if (this.isCurrentTurn(turnId) && this.candidateTranscriptRef.current) {
+        const text = this.candidateTranscriptRef.current;
         this.stopListening().catch(() => {});
-        this.commitUtterance(text);
+        this.commitUtterance(turnId, text);
       }
-    }, 1350);
+    }, SILENCE_FALLBACK_MS);
   }
 
   setCallbacks(callbacks: VoiceListenerCallbacks | null) {
@@ -112,6 +205,14 @@ class VoiceService {
 
   getIsListening(): boolean {
     return this.isListening;
+  }
+
+  getDebugTranscriptState(): { partial: string; final: string; turnId: number } {
+    return {
+      partial: this.lastPartialTranscript,
+      final: this.lastFinalTranscript,
+      turnId: this.sttTurnId,
+    };
   }
 
   getKokoroStatus(): { ready: boolean; reason: string; activeEngine: TtsEngineKind } {
@@ -134,9 +235,12 @@ class VoiceService {
    */
   async resetAudioState(): Promise<void> {
     this.speakTurnId += 1;
-    this.clearSilenceTimer();
-    this.latestPartial = '';
-    this.finalizedForCurrentUtterance = false;
+    this.sttTurnId += 1;
+    this.activeTurnId = null;
+    this.finalizedTurnId = null;
+    this.clearTimers();
+    this.candidateTranscriptRef.current = '';
+    this.lastPartialTranscript = '';
     this.isSpeaking = false;
     this.isListening = false;
     await this.stopSpeaking();
@@ -148,16 +252,22 @@ class VoiceService {
   }
 
   async startListening(locale = 'en-US'): Promise<void> {
+    const turnId = ++this.sttTurnId;
     // Strictly stop TTS before opening microphone
     await this.stopSpeaking();
+    if (this.sttTurnId !== turnId) return;
+
     this.isSpeaking = false;
-    this.clearSilenceTimer();
-    this.latestPartial = '';
-    this.finalizedForCurrentUtterance = false;
+    this.clearTimers();
+    this.candidateTranscriptRef.current = '';
+    this.lastPartialTranscript = '';
+    this.activeTurnId = turnId;
+    this.finalizedTurnId = null;
 
     try {
       if (this.isListening) {
         await Voice.cancel();
+        if (this.sttTurnId !== turnId) return;
       }
       this.isListening = true;
       await Voice.start(locale, {
@@ -166,6 +276,8 @@ class VoiceService {
         REQUIRES_ON_DEVICE_RECOGNITION: true,
       });
     } catch (err) {
+      if (this.sttTurnId !== turnId) return;
+      this.activeTurnId = null;
       this.isListening = false;
       const message = err instanceof Error ? err.message : 'Unable to start microphone.';
       this.callbacks?.onError(message);
@@ -173,7 +285,7 @@ class VoiceService {
   }
 
   async stopListening(): Promise<void> {
-    this.clearSilenceTimer();
+    this.clearTimers();
     this.isListening = false;
     try {
       await Voice.stop();
@@ -183,9 +295,12 @@ class VoiceService {
   }
 
   async cancelListening(): Promise<void> {
-    this.clearSilenceTimer();
-    this.latestPartial = '';
-    this.finalizedForCurrentUtterance = false;
+    this.sttTurnId += 1;
+    this.activeTurnId = null;
+    this.finalizedTurnId = null;
+    this.clearTimers();
+    this.candidateTranscriptRef.current = '';
+    this.lastPartialTranscript = '';
     this.isListening = false;
     try {
       await Voice.cancel();

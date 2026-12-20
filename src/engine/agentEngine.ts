@@ -393,19 +393,40 @@ export function buildLlmPrompt(transcript: string, state: AgentStore): string {
     .map((m) => `- ${m.title} (${m.countdownLabel})`)
     .join('\n');
 
-  const systemPrompt = [
-    'You are Kora, a sharp, direct offline voice assistant.',
-    'Answer in 1-2 short spoken sentences (max 30 words). Plain text only.',
-    'For greetings or general questions, just answer directly with NO JSON.',
-    'Only append ONE JSON line if the user explicitly asks to log, add a task/exam, or set a reminder:',
-    '{"action":"log_activity","summary":"short note","activity":"topic"}',
-    '{"action":"add_task","title":"name","category":"exam|task","countdown":"e.g. 3d left","durationMinutes":45}',
-    '{"action":"set_reminder","time":"e.g. 9:15 PM","message":"short note"}',
-    `Focus: ${state.tracking.activity} | Nudge: ${state.tracking.nextNudge}`,
-    topDeadlines ? `Deadlines:\n${topDeadlines}` : 'Deadlines: none',
-  ].join('\n');
+  const isCasual = isCasualGreetingOrQuestion(transcript);
 
-  return `<|im_start|>system\n${systemPrompt}<|im_end|>\n<|im_start|>user\n${transcript.trim()}<|im_end|>\n<|im_start|>assistant\n`;
+  const systemPrompt = isCasual
+    ? [
+        'You are Kora, a sharp, direct offline voice assistant.',
+        'Answer in 1-2 short spoken sentences (max 30 words). Plain text only. NO JSON.',
+        `Focus: ${state.tracking.activity} | Nudge: ${state.tracking.nextNudge}`,
+        topDeadlines ? `Deadlines:\n${topDeadlines}` : 'Deadlines: none',
+      ].join('\n')
+    : [
+        'You are Kora, a sharp, direct offline voice assistant.',
+        'Reply in 1 short sentence (max 20 words), then a single JSON action line. Copy exact times and topics from the user.',
+        '- Started/finished/working on an activity (e.g. "I just started studying...", "I finished..."):',
+        '{"action":"log_activity","summary":"Finished reading chapter 3 notes","activity":"Reading"}',
+        '- Add/save an exam, quiz, or task:',
+        '{"action":"add_task","title":"OS Quiz","category":"exam","countdown":"Next week","durationMinutes":45}',
+        '- Set/move a reminder (always include "message" with the topic when present, e.g. "review after dinner"):',
+        '{"action":"set_reminder","time":"7:00 AM","message":"stretch before work"}',
+        'If none apply, reply in plain text with NO JSON.',
+        `Focus: ${state.tracking.activity} | Nudge: ${state.tracking.nextNudge}`,
+        topDeadlines ? `Deadlines:\n${topDeadlines}` : 'Deadlines: none',
+      ].join('\n');
+
+  if (isCasual) {
+    return `<|im_start|>system\n${systemPrompt}<|im_end|>\n<|im_start|>user\n${transcript.trim()}<|im_end|>\n<|im_start|>assistant\n`;
+  }
+
+  return [
+    `<|im_start|>system\n${systemPrompt}<|im_end|>`,
+    `<|im_start|>user\nI finished reading chapter 3 notes<|im_end|>`,
+    `<|im_start|>assistant\nNice work logging that.\n{"action":"log_activity","summary":"Finished reading chapter 3 notes","activity":"Reading"}<|im_end|>`,
+    `<|im_start|>user\n${transcript.trim()}<|im_end|>`,
+    `<|im_start|>assistant\n`,
+  ].join('\n');
 }
 
 function normalizeAction(candidate: unknown): AgentAction | null {

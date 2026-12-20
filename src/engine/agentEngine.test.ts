@@ -173,12 +173,54 @@ test('applyAgentAction refuses noisy log_activity entries', () => {
   assert.equal(afterReal.tracking.activity, 'Labs');
 });
 
-test('buildLlmPrompt stays concise and explicitly forbids JSON for casual Q&A', () => {
+test('buildLlmPrompt omits JSON schema for casual Q&A and guides action extraction on non-casual turns', () => {
   const state = createInitialState();
-  const prompt = buildLlmPrompt('can you teach me c++', state);
-  assert.match(prompt, /NO JSON/i);
-  assert.match(prompt, /Computer Security Midterm/);
-  assert.ok(prompt.length < 1400, 'Prompt should remain compact for Qwen2.5-0.5B @ n_ctx 1024');
+
+  const casualPrompt = buildLlmPrompt('can you teach me c++', state);
+  assert.match(casualPrompt, /NO JSON/i);
+  assert.match(casualPrompt, /Computer Security Midterm/);
+  assert.doesNotMatch(casualPrompt, /"action"/);
+  assert.doesNotMatch(casualPrompt, /log_activity/);
+  assert.doesNotMatch(casualPrompt, /set_reminder/);
+  assert.ok(casualPrompt.length < 1400, 'Casual prompt should remain compact for Qwen2.5-0.5B @ n_ctx 1024');
+
+  const activityPrompt = buildLlmPrompt(
+    'I just started studying Computer Security for 45 minutes',
+    state
+  );
+  assert.match(activityPrompt, /log_activity/);
+  assert.match(activityPrompt, /I just started studying/i);
+  assert.doesNotMatch(activityPrompt, /short note/i);
+  assert.ok(activityPrompt.length < 1400, 'Action prompt should remain compact for Qwen2.5-0.5B @ n_ctx 1024');
+
+  const reminderPrompt = buildLlmPrompt('remind me to review after dinner at 8:30 PM', state);
+  assert.match(reminderPrompt, /set_reminder/);
+  assert.match(reminderPrompt, /"message"/);
+  assert.match(reminderPrompt, /review after dinner/i);
+});
+
+test('parseLlmResponse parses log_activity and set_reminder with topic accurately', () => {
+  const logReply = parseLlmResponse(
+    'Nice focus session.\n{"action":"log_activity","summary":"Started studying Computer Security for 45 minutes","activity":"Computer Security"}'
+  );
+  assert.equal(logReply.reply, 'Nice focus session.');
+  assert.deepEqual(logReply.action, {
+    action: 'log_activity',
+    summary: 'Started studying Computer Security for 45 minutes',
+    activity: 'Computer Security',
+  });
+  assert.equal(logReply.hadMalformedJson, undefined);
+
+  const reminderReply = parseLlmResponse(
+    'Got it, reminder set.\n{"action":"set_reminder","time":"8:30 PM","message":"review after dinner"}'
+  );
+  assert.equal(reminderReply.reply, 'Got it, reminder set.');
+  assert.deepEqual(reminderReply.action, {
+    action: 'set_reminder',
+    time: '8:30 PM',
+    message: 'review after dinner',
+  });
+  assert.equal(reminderReply.hadMalformedJson, undefined);
 });
 
 test('check-in slots, RAM pressure, validation, and model import helpers work accurately', () => {
