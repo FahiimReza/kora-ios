@@ -7,7 +7,7 @@ import {
   Text,
   View,
 } from 'react-native';
-import Svg, { Circle, Defs, Line, Path, RadialGradient, Stop } from 'react-native-svg';
+import Svg, { Circle, Defs, Path, RadialGradient, Stop } from 'react-native-svg';
 import type { AgentVoiceState } from '../engine/types';
 import { COLORS } from '../theme/colors';
 
@@ -17,21 +17,21 @@ interface AgentOrbProps {
   size?: number;
 }
 
-const VIEW_SIZE = 216;
+const VIEW_SIZE = 248;
 const CX = VIEW_SIZE / 2;
 const CY = VIEW_SIZE / 2;
 
-function buildOrganicRingPath(
+function buildRibbonPath(
   baseRadius: number,
   amp: number,
   freqA: number,
   freqB: number,
-  steps = 72
+  steps = 80
 ): string {
   let d = '';
   for (let i = 0; i <= steps; i++) {
     const theta = (i / steps) * Math.PI * 2;
-    const wave = Math.sin(theta * freqA) * 0.55 + Math.cos(theta * freqB) * 0.45;
+    const wave = Math.sin(theta * freqA) * 0.6 + Math.cos(theta * freqB) * 0.4;
     const r = baseRadius + wave * amp;
     const x = (CX + Math.cos(theta) * r).toFixed(1);
     const y = (CY + Math.sin(theta) * r).toFixed(1);
@@ -40,17 +40,48 @@ function buildOrganicRingPath(
   return `${d}Z`;
 }
 
-function buildArcPath(radius: number, startAngle: number, endAngle: number): string {
-  const x1 = CX + Math.cos(startAngle) * radius;
-  const y1 = CY + Math.sin(startAngle) * radius;
-  const x2 = CX + Math.cos(endAngle) * radius;
-  const y2 = CY + Math.sin(endAngle) * radius;
-  return `M${x1.toFixed(1)},${y1.toFixed(1)} A${radius.toFixed(1)},${radius.toFixed(1)} 0 0 1 ${x2.toFixed(1)},${y2.toFixed(1)}`;
+function buildFibonacciDots(count: number, radius: number, tilt: number) {
+  const dots: { key: number; x: number; y: number; r: number; color: string; opacity: number }[] = [];
+  const golden = Math.PI * (3 - Math.sqrt(5));
+  const cosT = Math.cos(tilt);
+  const sinT = Math.sin(tilt);
+
+  for (let i = 0; i < count; i++) {
+    const y0 = 1 - (i / (count - 1)) * 2;
+    const rad = Math.sqrt(Math.max(0, 1 - y0 * y0));
+    const theta = golden * i;
+    const x0 = Math.cos(theta) * rad;
+    const z0 = Math.sin(theta) * rad;
+
+    const ry = y0 * cosT - z0 * sinT;
+    const rz = y0 * sinT + z0 * cosT;
+    const rx = x0;
+
+    const wave = Math.sin(rx * 2.8) * Math.cos(ry * 2.5) * 6.5;
+    const rr = radius + wave;
+    const persp = 2.6 / (2.6 - rz * 0.72);
+    const sx = CX + rx * rr * persp;
+    const sy = CY + ry * rr * persp;
+    const depth = (rz + 1) * 0.5;
+    const rim = 1 - Math.abs(rz);
+
+    const color =
+      rim > 0.62 ? '#E879F9' : depth > 0.68 ? '#F5D0FE' : depth > 0.35 ? '#D946EF' : '#9D1C8F';
+    dots.push({
+      key: i,
+      x: sx,
+      y: sy,
+      r: 1.05 + rim * 1.15,
+      color,
+      opacity: Math.max(0.18, Math.min(0.95, 0.22 + depth * 0.45 + rim * 0.38)),
+    });
+  }
+  return dots;
 }
 
 /**
- * 60fps GPU-accelerated orb using native-driven Animated transforms on static
- * vector layers — silky smooth with negligible CPU usage on iPhone 11.
+ * 60fps GPU-accelerated violet-magenta fluid particle orb using native-driven
+ * Animated transforms on precomputed Fibonacci sphere shells — low CPU/RAM on iPhone 11.
  */
 export const AgentOrb = React.memo(function AgentOrb({
   voiceState,
@@ -61,47 +92,31 @@ export const AgentOrb = React.memo(function AgentOrb({
   const spinSlowAnim = useRef(new Animated.Value(0)).current;
   const spinFastAnim = useRef(new Animated.Value(0)).current;
   const rippleAnim = useRef(new Animated.Value(0)).current;
-  const emeraldOpacity = useRef(new Animated.Value(0)).current;
-  const thinkOpacity = useRef(new Animated.Value(0)).current;
+  const activeGlowAnim = useRef(new Animated.Value(0.35)).current;
   const scaleAnim = useRef(new Animated.Value(1)).current;
 
-  const paths = useMemo(
+  const layers = useMemo(
     () => ({
-      outerRing: buildOrganicRingPath(75, 4.5, 3, 5),
-      midRing: buildOrganicRingPath(66, 5.2, 4, 2),
-      innerRing: buildOrganicRingPath(56, 3.2, 5, 3),
-      arcA: buildArcPath(82, 0, Math.PI * 0.65),
-      arcB: buildArcPath(82, Math.PI, Math.PI * 1.4),
-      ticks: Array.from({ length: 32 }).map((_, i) => {
-        const angle = (i / 32) * Math.PI * 2;
-        const innerR = 34;
-        const outerR = i % 2 === 0 ? 44 : 40;
-        return {
-          key: i,
-          x1: CX + Math.cos(angle) * innerR,
-          y1: CY + Math.sin(angle) * innerR,
-          x2: CX + Math.cos(angle) * outerR,
-          y2: CY + Math.sin(angle) * outerR,
-          primary: i % 2 === 0,
-        };
-      }),
+      outerDots: buildFibonacciDots(180, 82, 0.42),
+      innerDots: buildFibonacciDots(96, 63, -0.58),
+      outerRibbon: buildRibbonPath(88, 5.2, 3, 5),
+      innerRibbon: buildRibbonPath(72, 4.0, 4, 2),
     }),
     []
   );
 
-  // Continuous GPU-driven loops
   useEffect(() => {
     const breatheLoop = Animated.loop(
       Animated.sequence([
         Animated.timing(breatheAnim, {
           toValue: 1,
-          duration: 1800,
+          duration: 1850,
           easing: Easing.inOut(Easing.sin),
           useNativeDriver: true,
         }),
         Animated.timing(breatheAnim, {
           toValue: 0,
-          duration: 1800,
+          duration: 1850,
           easing: Easing.inOut(Easing.sin),
           useNativeDriver: true,
         }),
@@ -111,7 +126,7 @@ export const AgentOrb = React.memo(function AgentOrb({
     const spinSlowLoop = Animated.loop(
       Animated.timing(spinSlowAnim, {
         toValue: 1,
-        duration: 14000,
+        duration: 16000,
         easing: Easing.linear,
         useNativeDriver: true,
       })
@@ -120,7 +135,7 @@ export const AgentOrb = React.memo(function AgentOrb({
     const spinFastLoop = Animated.loop(
       Animated.timing(spinFastAnim, {
         toValue: 1,
-        duration: 1800,
+        duration: 4200,
         easing: Easing.linear,
         useNativeDriver: true,
       })
@@ -148,65 +163,59 @@ export const AgentOrb = React.memo(function AgentOrb({
     };
   }, [breatheAnim, rippleAnim, spinFastAnim, spinSlowAnim]);
 
-  // State-driven smooth crossfades
   useEffect(() => {
     const isSpeaking = voiceState === 'speaking';
-    const isThinking = voiceState === 'thinking';
-    const isIdleOrPaused = voiceState === 'idle' || voiceState === 'paused';
+    const isThinking = voiceState === 'thinking' || voiceState === 'settling';
+    const isListening = voiceState === 'listening';
     const isEnded = voiceState === 'ended';
+    const isPaused = voiceState === 'paused' || voiceState === 'idle';
 
     Animated.parallel([
-      Animated.timing(emeraldOpacity, {
-        toValue: isSpeaking ? 1 : isThinking ? 0.55 : isEnded ? 0.08 : 0.25,
-        duration: 260,
-        useNativeDriver: true,
-      }),
-      Animated.timing(thinkOpacity, {
-        toValue: isThinking ? 1 : 0,
-        duration: 220,
+      Animated.timing(activeGlowAnim, {
+        toValue: isSpeaking ? 1 : isThinking ? 0.9 : isListening ? 0.78 : isEnded ? 0.25 : 0.48,
+        duration: 280,
         useNativeDriver: true,
       }),
       Animated.spring(scaleAnim, {
-        toValue: isSpeaking ? 1.07 : isThinking ? 0.94 : isEnded ? 0.86 : isIdleOrPaused ? 0.95 : 1.0,
+        toValue: isSpeaking ? 1.07 : isThinking ? 0.95 : isEnded ? 0.87 : isPaused ? 0.96 : 1.01,
         friction: 7,
         tension: 60,
         useNativeDriver: true,
       }),
     ]).start();
-  }, [emeraldOpacity, scaleAnim, thinkOpacity, voiceState]);
+  }, [activeGlowAnim, scaleAnim, voiceState]);
 
   const breatheScale = breatheAnim.interpolate({
     inputRange: [0, 1],
     outputRange: [0.97, 1.04],
   });
-
   const spinSlowDeg = spinSlowAnim.interpolate({
     inputRange: [0, 1],
     outputRange: ['0deg', '360deg'],
   });
-
   const spinReverseDeg = spinSlowAnim.interpolate({
     inputRange: [0, 1],
     outputRange: ['360deg', '0deg'],
   });
-
   const spinFastDeg = spinFastAnim.interpolate({
     inputRange: [0, 1],
     outputRange: ['0deg', '360deg'],
   });
-
   const rippleScale = rippleAnim.interpolate({
     inputRange: [0, 1],
-    outputRange: [0.76, 1.18],
+    outputRange: [0.76, 1.2],
   });
-
   const rippleAlpha = rippleAnim.interpolate({
     inputRange: [0, 0.7, 1],
-    outputRange: [0.35, 0.12, 0],
+    outputRange: [0.42, 0.14, 0],
   });
 
-  const baseOpacity =
-    voiceState === 'ended' ? 0.3 : voiceState === 'paused' || voiceState === 'idle' ? 0.62 : 1;
+  const isActive =
+    voiceState === 'listening' ||
+    voiceState === 'speaking' ||
+    voiceState === 'thinking' ||
+    voiceState === 'settling';
+  const showRipple = voiceState === 'listening' || voiceState === 'speaking';
 
   const overlayLabel =
     voiceState === 'ended'
@@ -215,13 +224,11 @@ export const AgentOrb = React.memo(function AgentOrb({
         ? 'Tap to talk'
         : null;
 
-  const showRipple = voiceState === 'listening' || voiceState === 'speaking';
-
   return (
     <Pressable
       onPress={onActivate}
       accessibilityRole="button"
-      accessibilityLabel={overlayLabel ?? 'Offline voice agent orb'}
+      accessibilityLabel={overlayLabel ?? 'Kora fluid particle orb'}
       style={({ pressed }) => [
         styles.container,
         { width: size, height: size, transform: [{ scale: pressed ? 0.96 : 1 }] },
@@ -233,131 +240,113 @@ export const AgentOrb = React.memo(function AgentOrb({
           {
             width: size,
             height: size,
-            opacity: baseOpacity,
             transform: [{ scale: Animated.multiply(scaleAnim, breatheScale) }],
           },
         ]}
       >
-        {/* Expanding listening/speaking ripple */}
+        {/* Volumetric magenta-violet aura */}
+        <Animated.View
+          pointerEvents="none"
+          style={[styles.layer, { opacity: activeGlowAnim }]}
+        >
+          <Svg width={size} height={size} viewBox={`0 0 ${VIEW_SIZE} ${VIEW_SIZE}`}>
+            <Defs>
+              <RadialGradient id="koraAura" cx="55%" cy="45%" r="52%">
+                <Stop offset="0%" stopColor="rgba(217, 70, 239, 0.42)" />
+                <Stop offset="42%" stopColor="rgba(157, 28, 143, 0.30)" />
+                <Stop offset="70%" stopColor="rgba(88, 28, 135, 0.10)" />
+                <Stop offset="100%" stopColor="rgba(0, 0, 0, 0)" />
+              </RadialGradient>
+            </Defs>
+            <Circle cx={CX} cy={CY} r={116} fill="url(#koraAura)" />
+          </Svg>
+        </Animated.View>
+
+        {/* Expanding speaking/listening ripple */}
         {showRipple && (
           <Animated.View
             pointerEvents="none"
             style={[
               styles.layer,
-              {
-                opacity: rippleAlpha,
-                transform: [{ scale: rippleScale }],
-              },
+              { opacity: rippleAlpha, transform: [{ scale: rippleScale }] },
             ]}
           >
             <Svg width={size} height={size} viewBox={`0 0 ${VIEW_SIZE} ${VIEW_SIZE}`}>
               <Circle
                 cx={CX}
                 cy={CY}
-                r={78}
+                r={88}
                 fill="none"
-                stroke={voiceState === 'speaking' ? COLORS.emerald : COLORS.textPrimary}
-                strokeWidth={1.1}
+                stroke={voiceState === 'speaking' ? COLORS.accentLight : COLORS.accent}
+                strokeWidth={1.25}
               />
             </Svg>
           </Animated.View>
         )}
 
-        {/* Base neutral ambient aura + crisp inner ticks */}
+        {/* Outer woven Fibonacci particle lattice */}
         <Animated.View
           pointerEvents="none"
-          style={[styles.layer, { transform: [{ rotate: spinSlowDeg }] }]}
+          style={[
+            styles.layer,
+            {
+              opacity: voiceState === 'ended' ? 0.35 : 0.96,
+              transform: [{ rotate: spinSlowDeg }],
+            },
+          ]}
         >
           <Svg width={size} height={size} viewBox={`0 0 ${VIEW_SIZE} ${VIEW_SIZE}`}>
-            <Defs>
-              <RadialGradient id="auraWhite" cx="50%" cy="50%" r="50%">
-                <Stop offset="0%" stopColor="rgba(255,255,255,0.14)" />
-                <Stop offset="55%" stopColor="rgba(161,161,170,0.05)" />
-                <Stop offset="100%" stopColor="rgba(0,0,0,0)" />
-              </RadialGradient>
-            </Defs>
-            <Circle cx={CX} cy={CY} r={96} fill="url(#auraWhite)" />
             <Path
-              d={paths.innerRing}
+              d={layers.outerRibbon}
               fill="none"
-              stroke="rgba(255,255,255,0.9)"
-              strokeWidth={1.7}
+              stroke="rgba(217, 70, 239, 0.24)"
+              strokeWidth={1.2}
             />
-            {paths.ticks.map((t) => (
-              <Line
-                key={t.key}
-                x1={t.x1}
-                y1={t.y1}
-                x2={t.x2}
-                y2={t.y2}
-                stroke={t.primary ? 'rgba(255,255,255,0.75)' : 'rgba(16,185,129,0.75)'}
-                strokeWidth={1.5}
-                strokeLinecap="round"
+            {layers.outerDots.map((d) => (
+              <Circle
+                key={d.key}
+                cx={d.x}
+                cy={d.y}
+                r={d.r}
+                fill={d.color}
+                opacity={d.opacity}
               />
             ))}
           </Svg>
         </Animated.View>
 
-        {/* Emerald speaking harmonic rings (crossfades smoothly on GPU) */}
+        {/* Counter-rotating inner pearlescent shell */}
         <Animated.View
           pointerEvents="none"
           style={[
             styles.layer,
-            { opacity: emeraldOpacity, transform: [{ rotate: spinReverseDeg }] },
-          ]}
-        >
-          <Svg width={size} height={size} viewBox={`0 0 ${VIEW_SIZE} ${VIEW_SIZE}`}>
-            <Defs>
-              <RadialGradient id="auraEmerald" cx="50%" cy="50%" r="50%">
-                <Stop offset="0%" stopColor="rgba(16,185,129,0.28)" />
-                <Stop offset="58%" stopColor="rgba(16,185,129,0.08)" />
-                <Stop offset="100%" stopColor="rgba(0,0,0,0)" />
-              </RadialGradient>
-            </Defs>
-            <Circle cx={CX} cy={CY} r={98} fill="url(#auraEmerald)" />
-            <Path
-              d={paths.outerRing}
-              fill="none"
-              stroke={COLORS.emeraldDark}
-              strokeOpacity={0.6}
-              strokeWidth={1.25}
-            />
-            <Path
-              d={paths.midRing}
-              fill="rgba(16,185,129,0.08)"
-              stroke={COLORS.emeraldLight}
-              strokeWidth={2}
-            />
-          </Svg>
-        </Animated.View>
-
-        {/* Thinking orbital inference arcs */}
-        <Animated.View
-          pointerEvents="none"
-          style={[
-            styles.layer,
-            { opacity: thinkOpacity, transform: [{ rotate: spinFastDeg }] },
+            {
+              opacity: isActive ? 0.95 : 0.65,
+              transform: [{ rotate: voiceState === 'thinking' ? spinFastDeg : spinReverseDeg }],
+            },
           ]}
         >
           <Svg width={size} height={size} viewBox={`0 0 ${VIEW_SIZE} ${VIEW_SIZE}`}>
             <Path
-              d={paths.arcA}
-              fill="none"
-              stroke={COLORS.emerald}
-              strokeWidth={2.2}
-              strokeLinecap="round"
+              d={layers.innerRibbon}
+              fill="rgba(157, 28, 143, 0.08)"
+              stroke="rgba(245, 208, 254, 0.32)"
+              strokeWidth={1.1}
             />
-            <Path
-              d={paths.arcB}
-              fill="none"
-              stroke={COLORS.textPrimary}
-              strokeWidth={1.6}
-              strokeLinecap="round"
-            />
+            {layers.innerDots.map((d) => (
+              <Circle
+                key={d.key}
+                cx={d.x}
+                cy={d.y}
+                r={d.r * 0.92}
+                fill={d.color}
+                opacity={d.opacity * 0.85}
+              />
+            ))}
           </Svg>
         </Animated.View>
 
-        {/* Center luminous pin-core */}
+        {/* Soft luminous core */}
         <View style={styles.coreDot} pointerEvents="none" />
       </Animated.View>
 
@@ -383,25 +372,25 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   coreDot: {
-    width: 10,
-    height: 10,
-    borderRadius: 5,
-    backgroundColor: COLORS.textPrimary,
-    shadowColor: COLORS.emerald,
+    width: 12,
+    height: 12,
+    borderRadius: 6,
+    backgroundColor: '#FAF5FF',
+    shadowColor: '#D946EF',
     shadowOffset: { width: 0, height: 0 },
-    shadowOpacity: 0.9,
-    shadowRadius: 10,
+    shadowOpacity: 0.95,
+    shadowRadius: 14,
   },
   overlayLabelWrap: {
     position: 'absolute',
     alignItems: 'center',
     justifyContent: 'center',
-    backgroundColor: 'rgba(0,0,0,0.65)',
-    paddingHorizontal: 10,
-    paddingVertical: 4,
+    backgroundColor: 'rgba(13, 13, 15, 0.82)',
+    paddingHorizontal: 12,
+    paddingVertical: 5,
     borderRadius: 999,
     borderWidth: 1,
-    borderColor: COLORS.border,
+    borderColor: 'rgba(217, 70, 239, 0.35)',
   },
   overlayLabel: {
     fontSize: 11.5,

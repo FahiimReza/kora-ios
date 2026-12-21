@@ -13,6 +13,7 @@ import {
   MoreHorizontal,
   Pencil,
   Play,
+  Search,
   Sparkles,
   Trash2,
   X,
@@ -24,6 +25,7 @@ import {
   type AgentStore,
   type MemoryItem,
 } from '../engine/agentEngine';
+import { KoraStarBadge } from '../components/KoraStarBadge';
 import { COLORS } from '../theme/colors';
 
 interface MemoryScreenProps {
@@ -34,11 +36,15 @@ interface MemoryScreenProps {
   onCompleteItem?: (itemId: string) => void;
   onToggleGoal?: (goalId: string) => void;
   onCancelReminder?: (reminderId: string) => void;
+  onSnoozeReminder?: (reminderId: string) => void;
+  onAddNote?: (title: string, content: string) => void;
+  onDeleteNote?: (noteId: string) => void;
   onConfirmPending?: (decision: 'confirm' | 'cancel') => void;
   onDeleteTimelineEntry: (entryId: string) => void;
   onClearNoiseTimeline: () => void;
   onTellSomethingNew: () => void;
   onReturnToAgent: () => void;
+  onPlayBriefing?: () => void;
 }
 
 function isUrgentCountdown(countdownLabel: string): boolean {
@@ -53,23 +59,91 @@ export function MemoryScreen({
   onCompleteItem,
   onToggleGoal,
   onCancelReminder,
+  onSnoozeReminder,
+  onAddNote,
+  onDeleteNote,
   onConfirmPending,
   onDeleteTimelineEntry,
   onClearNoiseTimeline,
   onTellSomethingNew,
   onReturnToAgent,
+  onPlayBriefing,
 }: MemoryScreenProps) {
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editTitle, setEditTitle] = useState('');
   const [editCountdown, setEditCountdown] = useState('');
   const [editError, setEditError] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [filterChip, setFilterChip] = useState<'all' | 'open' | 'done' | 'exams'>('all');
+  const [addingNote, setAddingNote] = useState(false);
+  const [noteTitle, setNoteTitle] = useState('');
+  const [noteContent, setNoteContent] = useState('');
 
   const priority = useMemo(() => getProactivePriorityCopy(store), [store]);
   const noiseCount = useMemo(
     () => store.spokenTimeline.filter((entry) => isTimelineNoise(entry.summary)).length,
     [store.spokenTimeline]
   );
+
+  const normalizedSearch = searchQuery.trim().toLowerCase();
+  const filteredMemories = useMemo(() => {
+    return store.memories.filter((item) => {
+      if (filterChip === 'open' && item.completed) return false;
+      if (filterChip === 'done' && !item.completed) return false;
+      if (filterChip === 'exams' && item.category !== 'exam') return false;
+      if (!normalizedSearch) return true;
+      return (
+        item.title.toLowerCase().includes(normalizedSearch) ||
+        item.countdownLabel.toLowerCase().includes(normalizedSearch) ||
+        item.contextNote.toLowerCase().includes(normalizedSearch)
+      );
+    });
+  }, [store.memories, filterChip, normalizedSearch]);
+
+  const filteredTimeline = useMemo(() => {
+    if (!normalizedSearch) return store.spokenTimeline;
+    return store.spokenTimeline.filter((e) =>
+      e.summary.toLowerCase().includes(normalizedSearch)
+    );
+  }, [store.spokenTimeline, normalizedSearch]);
+
+  const filteredGoals = useMemo(() => {
+    if (!normalizedSearch) return store.goals;
+    return store.goals.filter(
+      (g) =>
+        g.title.toLowerCase().includes(normalizedSearch) ||
+        g.targetLabel.toLowerCase().includes(normalizedSearch)
+    );
+  }, [store.goals, normalizedSearch]);
+
+  const filteredReminders = useMemo(() => {
+    if (!normalizedSearch) return store.reminders;
+    return store.reminders.filter(
+      (r) =>
+        r.message.toLowerCase().includes(normalizedSearch) ||
+        r.timeLabel.toLowerCase().includes(normalizedSearch) ||
+        (r.repeatRule ?? '').toLowerCase().includes(normalizedSearch)
+    );
+  }, [store.reminders, normalizedSearch]);
+
+  const filteredNotes = useMemo(() => {
+    if (!normalizedSearch) return store.notes;
+    return store.notes.filter(
+      (n) =>
+        n.title.toLowerCase().includes(normalizedSearch) ||
+        n.content.toLowerCase().includes(normalizedSearch)
+    );
+  }, [store.notes, normalizedSearch]);
+
+  const handleSaveNote = () => {
+    const cleanContent = noteContent.trim();
+    if (!cleanContent || !onAddNote) return;
+    onAddNote(noteTitle.trim() || 'Study Note', cleanContent);
+    setNoteTitle('');
+    setNoteContent('');
+    setAddingNote(false);
+  };
 
   const startEditing = (item: MemoryItem) => {
     setOpenMenuId(null);
@@ -106,9 +180,56 @@ export function MemoryScreen({
         showsVerticalScrollIndicator={false}
       >
         {/* Header */}
-        <View style={styles.header}>
-          <Text style={styles.title}>What I Remember</Text>
-          <Text style={styles.subtitle}>Saved locally in SQLite · casual chat is ignored.</Text>
+        <View style={[styles.header, { flexDirection: 'row', alignItems: 'center', gap: 10 }]}>
+          <KoraStarBadge size="md" variant="star" />
+          <View style={{ flex: 1 }}>
+            <Text style={styles.title}>What I Remember</Text>
+            <Text style={styles.subtitle}>Saved locally in SQLite · casual chat is ignored.</Text>
+          </View>
+          {onPlayBriefing && (
+            <Pressable
+              onPress={onPlayBriefing}
+              style={({ pressed }) => [styles.briefingBtn, pressed && styles.pressed]}
+            >
+              <Play size={11} color={COLORS.accentLight} fill={COLORS.accentLight} />
+              <Text style={styles.briefingBtnText}>Briefing</Text>
+            </Pressable>
+          )}
+        </View>
+
+        {/* Pill Search Bar & Filter Chips */}
+        <View style={styles.searchBar}>
+          <Search size={15} color={COLORS.textSubtle} strokeWidth={1.9} />
+          <TextInput
+            value={searchQuery}
+            onChangeText={setSearchQuery}
+            placeholder="Search tasks, notes, goals…"
+            placeholderTextColor={COLORS.textSubtle}
+            style={styles.searchInput}
+          />
+          {searchQuery.length > 0 && (
+            <Pressable onPress={() => setSearchQuery('')} hitSlop={8}>
+              <X size={14} color={COLORS.textSubtle} strokeWidth={2} />
+            </Pressable>
+          )}
+        </View>
+        <View style={styles.filterRow}>
+          {(['all', 'open', 'done', 'exams'] as const).map((chip) => {
+            const active = filterChip === chip;
+            return (
+              <Pressable
+                key={chip}
+                onPress={() => setFilterChip(chip)}
+                style={[styles.filterChip, active && styles.filterChipActive]}
+              >
+                <Text
+                  style={[styles.filterChipText, active && styles.filterChipTextActive]}
+                >
+                  {chip.charAt(0).toUpperCase() + chip.slice(1)}
+                </Text>
+              </Pressable>
+            );
+          })}
         </View>
 
         {/* Pending Destructive Action Confirmation Banner */}
@@ -167,7 +288,7 @@ export function MemoryScreen({
             )}
           </View>
 
-          {store.spokenTimeline.length === 0 ? (
+          {filteredTimeline.length === 0 ? (
             <View style={styles.emptyCard}>
               <Text style={styles.emptyTitle}>No activities logged yet.</Text>
               <Text style={styles.emptySubtitle}>
@@ -176,8 +297,8 @@ export function MemoryScreen({
             </View>
           ) : (
             <View style={styles.timelineCard}>
-              {store.spokenTimeline.map((entry, idx) => {
-                const isLast = idx === store.spokenTimeline.length - 1;
+              {filteredTimeline.map((entry, idx) => {
+                const isLast = idx === filteredTimeline.length - 1;
                 return (
                   <View key={entry.id} style={styles.timelineRow}>
                     <View style={styles.timelineRail}>
@@ -216,16 +337,16 @@ export function MemoryScreen({
             <Text style={styles.savedCount}>{store.memories.length} saved</Text>
           </View>
 
-          {store.memories.length === 0 ? (
+          {filteredMemories.length === 0 ? (
             <View style={styles.emptyCard}>
-              <Text style={styles.emptyTitle}>No captured deadlines yet.</Text>
+              <Text style={styles.emptyTitle}>No matching tasks.</Text>
               <Text style={styles.emptySubtitle}>
-                Tap &ldquo;Tell me something new&rdquo; to log an exam or task by voice.
+                Try clearing the search/filter or tap &ldquo;Tell me something new&rdquo;.
               </Text>
             </View>
           ) : (
             <View style={styles.memoryList}>
-              {store.memories.map((item) => {
+              {filteredMemories.map((item) => {
                 const isEditing = editingId === item.id;
                 const isMenuOpen = openMenuId === item.id;
                 const urgent = isUrgentCountdown(item.countdownLabel);
@@ -378,17 +499,19 @@ export function MemoryScreen({
         <View style={styles.section}>
           <View style={styles.sectionHeaderRow}>
             <Text style={styles.sectionTitle}>Goals</Text>
-            <Text style={styles.savedCount}>{store.goals.length} saved</Text>
+            <Text style={styles.savedCount}>{filteredGoals.length} shown</Text>
           </View>
-          {store.goals.length === 0 ? (
+          {filteredGoals.length === 0 ? (
             <View style={styles.emptyCard}>
               <Text style={styles.emptySubtitle}>
-                Say &ldquo;Set a goal to study 2 hours daily&rdquo; to track one.
+                {normalizedSearch
+                  ? 'No matching goals.'
+                  : 'Say "Set a goal to study 2 hours daily" to track one.'}
               </Text>
             </View>
           ) : (
             <View style={styles.memoryList}>
-              {store.goals.map((goal) => (
+              {filteredGoals.map((goal) => (
                 <Pressable
                   key={goal.id}
                   onPress={() => onToggleGoal?.(goal.id)}
@@ -438,25 +561,43 @@ export function MemoryScreen({
           <View style={styles.sectionHeaderRow}>
             <Text style={styles.sectionTitle}>Reminders</Text>
             <Text style={styles.savedCount}>
-              {store.reminders.filter((r) => r.status === 'scheduled').length} active
+              {filteredReminders.filter((r) => r.status === 'scheduled').length} active
             </Text>
           </View>
-          {store.reminders.length === 0 ? (
+          {filteredReminders.length === 0 ? (
             <View style={styles.emptyCard}>
               <Text style={styles.emptySubtitle}>
-                Say &ldquo;Remind me to review at 8:30 PM&rdquo; to schedule a local notification.
+                {normalizedSearch
+                  ? 'No matching reminders.'
+                  : 'Say "Remind me to review at 8:30 PM" to schedule a local notification.'}
               </Text>
             </View>
           ) : (
             <View style={styles.memoryList}>
-              {store.reminders.slice(0, 8).map((rem) => (
+              {filteredReminders.slice(0, 8).map((rem) => (
                 <View key={rem.id} style={styles.compactRowCard}>
                   <View style={styles.memoryMainPress}>
                     <Text style={styles.memoryTitle} numberOfLines={1}>
                       {rem.timeLabel} — {rem.message}
                     </Text>
-                    <Text style={styles.heardAt}>{rem.status}</Text>
+                    <View style={styles.reminderMetaRow}>
+                      <Text style={styles.heardAt}>{rem.status}</Text>
+                      {rem.repeatRule && rem.repeatRule !== 'none' && (
+                        <View style={styles.repeatBadge}>
+                          <Text style={styles.repeatBadgeText}>{rem.repeatRule}</Text>
+                        </View>
+                      )}
+                    </View>
                   </View>
+                  {rem.status === 'scheduled' && onSnoozeReminder && (
+                    <Pressable
+                      onPress={() => onSnoozeReminder(rem.id)}
+                      accessibilityLabel={`Snooze ${rem.message} 15 minutes`}
+                      style={styles.snoozePill}
+                    >
+                      <Text style={styles.snoozePillText}>+15m</Text>
+                    </Pressable>
+                  )}
                   {rem.status === 'scheduled' && onCancelReminder && (
                     <Pressable
                       onPress={() => onCancelReminder(rem.id)}
@@ -464,6 +605,82 @@ export function MemoryScreen({
                       style={styles.timelineDeleteBtn}
                     >
                       <X size={15} color={COLORS.danger} strokeWidth={2} />
+                    </Pressable>
+                  )}
+                </View>
+              ))}
+            </View>
+          )}
+        </View>
+
+        {/* 6. Study Notes (Local RAG & Manual CRUD) */}
+        <View style={styles.section}>
+          <View style={styles.sectionHeaderRow}>
+            <Text style={styles.sectionTitle}>Study Notes</Text>
+            {onAddNote && (
+              <Pressable
+                onPress={() => setAddingNote((open) => !open)}
+                style={styles.cleanupBtn}
+              >
+                <Text style={styles.cleanupBtnText}>
+                  {addingNote ? 'Cancel' : '+ Add Note'}
+                </Text>
+              </Pressable>
+            )}
+          </View>
+
+          {addingNote && (
+            <View style={styles.editCard}>
+              <TextInput
+                value={noteTitle}
+                onChangeText={setNoteTitle}
+                placeholder="Topic (e.g. Security Midterm)"
+                placeholderTextColor={COLORS.textSubtle}
+                style={styles.editInput}
+              />
+              <TextInput
+                value={noteContent}
+                onChangeText={setNoteContent}
+                placeholder="Key note snippet for quiz & offline Q&A…"
+                placeholderTextColor={COLORS.textSubtle}
+                style={styles.editInput}
+              />
+              <Pressable
+                onPress={handleSaveNote}
+                style={({ pressed }) => [styles.noteSaveBtn, pressed && styles.pressed]}
+              >
+                <Text style={styles.noteSaveBtnText}>Save Note</Text>
+              </Pressable>
+            </View>
+          )}
+
+          {filteredNotes.length === 0 ? (
+            <View style={styles.emptyCard}>
+              <Text style={styles.emptySubtitle}>
+                {normalizedSearch
+                  ? 'No matching notes.'
+                  : 'Add study notes for offline RAG Q&A and dynamic quizzes.'}
+              </Text>
+            </View>
+          ) : (
+            <View style={styles.memoryList}>
+              {filteredNotes.map((note) => (
+                <View key={note.id} style={styles.compactRowCard}>
+                  <View style={styles.memoryMainPress}>
+                    <Text style={styles.memoryTitle} numberOfLines={1}>
+                      {note.title}
+                    </Text>
+                    <Text style={styles.heardAt} numberOfLines={2}>
+                      {note.content}
+                    </Text>
+                  </View>
+                  {onDeleteNote && (
+                    <Pressable
+                      onPress={() => onDeleteNote(note.id)}
+                      accessibilityLabel={`Delete note ${note.title}`}
+                      style={styles.timelineDeleteBtn}
+                    >
+                      <Trash2 size={14} color={COLORS.textSubtle} strokeWidth={1.75} />
                     </Pressable>
                   )}
                 </View>
@@ -877,6 +1094,109 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     paddingHorizontal: 8,
     paddingVertical: 2,
+  },
+  briefingBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 11,
+    paddingVertical: 6,
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: 'rgba(217,70,239,0.45)',
+    backgroundColor: 'rgba(217,70,239,0.14)',
+  },
+  briefingBtnText: {
+    fontSize: 11,
+    fontWeight: '600',
+    color: COLORS.accentLight,
+  },
+  searchBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    height: 40,
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: COLORS.borderSubtle,
+    backgroundColor: COLORS.surfaceElevated,
+    paddingHorizontal: 14,
+    marginBottom: 8,
+  },
+  searchInput: {
+    flex: 1,
+    fontSize: 12.5,
+    color: COLORS.textPrimary,
+  },
+  filterRow: {
+    flexDirection: 'row',
+    gap: 6,
+    marginBottom: 12,
+  },
+  filterChip: {
+    paddingHorizontal: 12,
+    paddingVertical: 5,
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    backgroundColor: COLORS.surface,
+  },
+  filterChipActive: {
+    borderColor: COLORS.accent,
+    backgroundColor: 'rgba(217,70,239,0.18)',
+  },
+  filterChipText: {
+    fontSize: 11,
+    fontWeight: '500',
+    color: COLORS.textMuted,
+  },
+  filterChipTextActive: {
+    color: COLORS.accentPearl,
+    fontWeight: '600',
+  },
+  reminderMetaRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    marginTop: 2,
+  },
+  repeatBadge: {
+    borderRadius: 6,
+    borderWidth: 1,
+    borderColor: 'rgba(217,70,239,0.4)',
+    backgroundColor: 'rgba(217,70,239,0.14)',
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+  },
+  repeatBadgeText: {
+    fontSize: 9.5,
+    fontWeight: '600',
+    color: COLORS.accentPearl,
+  },
+  snoozePill: {
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: COLORS.borderSubtle,
+    backgroundColor: COLORS.surfaceElevated,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+  },
+  snoozePillText: {
+    fontSize: 10,
+    fontWeight: '600',
+    color: COLORS.accentLight,
+  },
+  noteSaveBtn: {
+    height: 38,
+    borderRadius: 10,
+    backgroundColor: COLORS.accent,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  noteSaveBtnText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: COLORS.bg,
   },
   fab: {
     position: 'absolute',

@@ -54,14 +54,66 @@ export interface GoalItem {
 
 export type ReminderStatus = 'scheduled' | 'fired' | 'cancelled';
 
+export type RepeatRule = 'none' | 'daily' | 'weekdays' | 'weekly';
+
 export interface ReminderItem {
   id: string;
   timeLabel: string;
   message: string;
   status: ReminderStatus;
   notificationId?: string | null;
+  repeatRule?: RepeatRule;
   createdAt: number;
   firedAt?: number | null;
+}
+
+export interface StudyNote {
+  id: string;
+  taskId?: string | null;
+  title: string;
+  content: string;
+  createdAt: number;
+}
+
+export interface QuizQuestionItem {
+  label: string;
+  question: string;
+  keywords: string[];
+  fromNote?: boolean;
+}
+
+export interface ActiveQuizState {
+  topic: string;
+  currentIndex: number;
+  totalQuestions: number;
+  score: number;
+  weakTopics: string[];
+  awaitingAnswer: boolean;
+  currentQuestion: string;
+  currentAnswerKeywords: string[];
+  questions?: QuizQuestionItem[];
+}
+
+export interface FocusTimerState {
+  id: string;
+  label: string;
+  durationMinutes: number;
+  startedAt: number;
+  endsAt: number;
+  notificationId?: string | null;
+  active: boolean;
+}
+
+export interface UndoSnapshot {
+  id: string;
+  label: string;
+  timestamp: number;
+  memories: MemoryItem[];
+  goals: GoalItem[];
+  reminders: ReminderItem[];
+  notes: StudyNote[];
+  spokenTimeline: SpokenLogEntry[];
+  tracking: TrackingContext;
 }
 
 export interface SpokenLogEntry {
@@ -191,6 +243,13 @@ export type AgentAction =
       action: 'set_reminder';
       time: string;
       message?: string;
+      repeatRule?: RepeatRule;
+    }
+  | {
+      action: 'add_note';
+      taskQuery?: string;
+      title?: string;
+      content: string;
     }
   | {
       action: 'cancel_reminder';
@@ -220,11 +279,15 @@ export interface AgentStore {
   memories: MemoryItem[];
   goals: GoalItem[];
   reminders: ReminderItem[];
+  notes: StudyNote[];
   spokenTimeline: SpokenLogEntry[];
   dayBlocks: DayBlock[];
   settings: EngineSettings;
   nudgeCursor: number;
   pendingConfirmation: PendingConfirmation | null;
+  activeQuiz: ActiveQuizState | null;
+  focusTimer: FocusTimerState | null;
+  lowPowerMode: boolean;
 }
 
 export interface ParsedLlmResponse {

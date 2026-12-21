@@ -34,6 +34,7 @@ import {
   type RamPressureLevel,
   type VoiceProfile,
 } from '../engine/agentEngine';
+import { KoraStarBadge } from '../components/KoraStarBadge';
 import { COLORS } from '../theme/colors';
 
 export interface ModelTestResult {
@@ -63,6 +64,10 @@ interface EngineScreenProps {
   onPreviewVoice: (voice: VoiceProfile) => void;
   onStopVoicePreview: () => void;
   previewingVoiceId: string | null;
+  lowPowerMode?: boolean;
+  onToggleLowPower?: (enabled: boolean) => void;
+  onExportBackup?: (format: 'json' | 'md') => Promise<void>;
+  onImportBackup?: () => Promise<{ ok: boolean; message: string }>;
 }
 
 const RAM_COLORS: Record<RamPressureLevel, string> = {
@@ -102,6 +107,10 @@ export function EngineScreen({
   onPreviewVoice,
   onStopVoicePreview,
   previewingVoiceId,
+  lowPowerMode = false,
+  onToggleLowPower,
+  onExportBackup,
+  onImportBackup,
 }: EngineScreenProps) {
   const [filesPickerOpen, setFilesPickerOpen] = useState(false);
   const [voiceSheetOpen, setVoiceSheetOpen] = useState(false);
@@ -112,6 +121,7 @@ export function EngineScreen({
   const [testResult, setTestResult] = useState<ModelTestResult | null>(null);
   const [benchmarking, setBenchmarking] = useState(false);
   const [benchmarkResult, setBenchmarkResult] = useState<BenchmarkResult | null>(null);
+  const [restoreMessage, setRestoreMessage] = useState<{ ok: boolean; text: string } | null>(null);
 
   const { activeModel } = settings;
   const ramPressure = getRamPressure(activeModel.ramUsedGb, activeModel.ramTotalGb);
@@ -131,7 +141,7 @@ export function EngineScreen({
     if (llmStatus === 'loaded') return `Loaded · Offline · n_ctx 1024 · GPU ${settings.gpuLayers}`;
     if (llmStatus === 'background_unloaded') return 'Unloaded in background (RAM protected)';
     if (llmStatus === 'error') return 'Initialization failed';
-    return activeModel.fileUri ? 'On disk · Unloaded' : 'Unloaded · Import a .gguf file';
+    return activeModel.fileUri ? 'On disk · Unloaded' : 'No models imported yet — Import .gguf';
   })();
 
   const statusDotColor =
@@ -205,7 +215,8 @@ export function EngineScreen({
         showsVerticalScrollIndicator={false}
       >
         {/* Header */}
-        <View style={styles.header}>
+        <View style={[styles.header, { flexDirection: 'row', alignItems: 'center', gap: 10 }]}>
+          <KoraStarBadge size="md" variant="star" />
           <Text style={styles.title}>Agent Brain</Text>
         </View>
 
@@ -441,39 +452,45 @@ export function EngineScreen({
 
           {filesPickerOpen && (
             <View style={styles.pickerPanel}>
-              <Text style={styles.pickerHeader}>On My iPhone · Kora Models</Text>
-              {availableModels.map((model) => {
-                const selected =
-                  (model.fileUri && model.fileUri === activeModel.fileUri) ||
-                  (!model.fileUri && model.id === activeModel.id && !activeModel.fileUri);
-                const itemPressure = getRamPressure(model.ramUsedGb, model.ramTotalGb);
-                const itemColor = RAM_COLORS[itemPressure.level];
-                const isOnDisk = Boolean(model.fileUri);
-                return (
-                  <Pressable
-                    key={model.fileUri ?? model.id}
-                    onPress={() => {
-                      setTestResult(null);
-                      onSelectLocalModel(model);
-                      setFilesPickerOpen(false);
-                    }}
-                    style={styles.modelOptionRow}
-                  >
-                    <View style={styles.modelOptionInfo}>
-                      <Text style={styles.modelOptionName} numberOfLines={1}>
-                        {model.name}
-                      </Text>
-                      <Text style={styles.modelOptionMeta}>
-                        {isOnDisk ? 'On disk' : 'Not imported'} · ~{model.sizeMb} MB ·{' '}
-                        <Text style={{ color: itemColor }}>{itemPressure.label}</Text>
-                      </Text>
-                    </View>
-                    {selected && (
-                      <Check size={14} color={COLORS.emerald} strokeWidth={2.5} />
-                    )}
-                  </Pressable>
-                );
-              })}
+              <Text style={styles.pickerHeader}>On My iPhone · Imported Models</Text>
+              {availableModels.length === 0 ? (
+                <Text style={styles.emptyModelsText}>
+                  No models imported yet — Import .gguf
+                </Text>
+              ) : (
+                availableModels.map((model) => {
+                  const selected =
+                    (model.fileUri && model.fileUri === activeModel.fileUri) ||
+                    (!model.fileUri && model.id === activeModel.id && !activeModel.fileUri);
+                  const itemPressure = getRamPressure(model.ramUsedGb, model.ramTotalGb);
+                  const itemColor = RAM_COLORS[itemPressure.level];
+                  const isOnDisk = Boolean(model.fileUri);
+                  return (
+                    <Pressable
+                      key={model.fileUri ?? model.id}
+                      onPress={() => {
+                        setTestResult(null);
+                        onSelectLocalModel(model);
+                        setFilesPickerOpen(false);
+                      }}
+                      style={styles.modelOptionRow}
+                    >
+                      <View style={styles.modelOptionInfo}>
+                        <Text style={styles.modelOptionName} numberOfLines={1}>
+                          {model.name}
+                        </Text>
+                        <Text style={styles.modelOptionMeta}>
+                          {isOnDisk ? 'On disk' : 'Not imported'} · ~{model.sizeMb} MB ·{' '}
+                          <Text style={{ color: itemColor }}>{itemPressure.label}</Text>
+                        </Text>
+                      </View>
+                      {selected && (
+                        <Check size={14} color={COLORS.emerald} strokeWidth={2.5} />
+                      )}
+                    </Pressable>
+                  );
+                })
+              )}
 
               <Pressable
                 onPress={handleImportPress}
@@ -667,6 +684,78 @@ export function EngineScreen({
 
             {timeError && <Text style={styles.errorText}>{timeError}</Text>}
           </View>
+        </View>
+
+        {/* 4. Low-Power / Thermal Guard & Data Ownership Backup */}
+        <View style={styles.groupedCard}>
+          {onToggleLowPower && (
+            <>
+              <View style={styles.toggleRow}>
+                <View style={{ flex: 1, paddingRight: 8 }}>
+                  <Text style={styles.toggleLabel}>Low-Power / Thermal Guard</Text>
+                  <Text style={styles.kokoroHint}>
+                    {lowPowerMode
+                      ? 'Active: GPU 0 recommended, reduced orb rate.'
+                      : 'Balanced A13 profile: GPU 16, 60fps orb.'}
+                  </Text>
+                </View>
+                <Switch
+                  value={lowPowerMode}
+                  onValueChange={onToggleLowPower}
+                  trackColor={{ false: COLORS.border, true: COLORS.emerald }}
+                  thumbColor={COLORS.textPrimary}
+                />
+              </View>
+              <View style={styles.divider} />
+            </>
+          )}
+
+          {(onExportBackup || onImportBackup) && (
+            <View style={styles.scheduleSection}>
+              <Text style={styles.scheduleHint}>Backup &amp; Restore (Files app)</Text>
+              <View style={{ flexDirection: 'row', gap: 8, marginTop: 6 }}>
+                {onExportBackup && (
+                  <>
+                    <Pressable
+                      onPress={() => onExportBackup('json')}
+                      style={({ pressed }) => [styles.importBtn, styles.flex1, pressed && styles.pressed]}
+                    >
+                      <Text style={styles.importBtnText}>Export JSON</Text>
+                    </Pressable>
+                    <Pressable
+                      onPress={() => onExportBackup('md')}
+                      style={({ pressed }) => [styles.importBtn, styles.flex1, pressed && styles.pressed]}
+                    >
+                      <Text style={styles.importBtnText}>Export MD</Text>
+                    </Pressable>
+                  </>
+                )}
+                {onImportBackup && (
+                  <Pressable
+                    onPress={async () => {
+                      const res = await onImportBackup();
+                      if (res.message) setRestoreMessage({ ok: res.ok, text: res.message });
+                    }}
+                    style={({ pressed }) => [styles.importBtn, styles.flex1, pressed && styles.pressed]}
+                  >
+                    <Text style={[styles.importBtnText, { color: COLORS.emeraldLight }]}>
+                      Restore
+                    </Text>
+                  </Pressable>
+                )}
+              </View>
+              {restoreMessage && (
+                <Text
+                  style={[
+                    styles.kokoroHint,
+                    { color: restoreMessage.ok ? COLORS.liveDot : COLORS.danger, marginTop: 6 },
+                  ]}
+                >
+                  {restoreMessage.text}
+                </Text>
+              )}
+            </View>
+          )}
         </View>
       </ScrollView>
 
@@ -886,6 +975,12 @@ const styles = StyleSheet.create({
     marginTop: 5,
     fontSize: 10,
     color: COLORS.coolWarn,
+  },
+  emptyModelsText: {
+    fontSize: 11.5,
+    color: COLORS.textSubtle,
+    paddingVertical: 10,
+    textAlign: 'center',
   },
   gpuRow: {
     marginTop: 10,

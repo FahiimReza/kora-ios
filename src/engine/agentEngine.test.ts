@@ -3,13 +3,22 @@ import assert from 'node:assert/strict';
 import {
   addCheckInSlot,
   applyAgentAction,
+  applyUndoSnapshot,
+  buildDailyBriefing,
   buildLlmPrompt,
+  buildQuestionsFromNotes,
+  cancelFocusTimer,
   cleanupNoiseFromTimeline,
+  completeFocusTimer,
   createInitialState,
   createModelFromFilename,
+  createUndoSnapshot,
   deleteTimelineEntry,
   detectConfirmationIntent,
+  detectRepeatRule,
+  evaluateQuizAnswer,
   executeAgentAction,
+  extendFocusTimer,
   extractTimeFromText,
   findMatchingTasksInStore,
   focusMemoryItem,
@@ -28,24 +37,37 @@ import {
   processUserMessage,
   removeCheckInSlot,
   resolvePendingConfirmation,
+  retrieveRelevantNotes,
+  startFocusTimer,
   startNewMemoryPrompt,
+  startQuizSession,
   toggleCheckInSlot,
   updateMemoryItem,
   validateMemoryEdit,
   validateQuickReply,
 } from './agentEngine';
+import { getPowerRecommendation } from '../services/powerGuardService';
 
-test('initial state seeds honest unloaded defaults, Kokoro presets, and minimal Agent greeting', () => {
+function parseJsonBackupForTest(raw: string) {
+  const parsed = JSON.parse(raw) as Record<string, unknown>;
+  return {
+    tasks: Array.isArray(parsed.tasks) ? parsed.tasks : [],
+    goals: Array.isArray(parsed.goals) ? parsed.goals : [],
+    notes: Array.isArray(parsed.notes) ? parsed.notes : [],
+  };
+}
+
+  test('initial state seeds honest unloaded defaults, Kokoro presets, and minimal Agent greeting', () => {
   const state = createInitialState();
   assert.equal(state.voiceState, 'idle');
   assert.equal(state.messages.length, 1);
   assert.equal(state.tracking.activity, 'Coding');
   assert.equal(state.tracking.nextNudge, '8:30 PM');
   assert.equal(state.settings.activeModel.fileUri, undefined);
-  assert.equal(state.settings.activeModel.isCatalogPreset, true);
-  assert.match(state.settings.activeModel.statusLabel, /not imported/i);
+  assert.equal(state.settings.activeModel.isCatalogPreset, false);
+  assert.match(state.settings.activeModel.statusLabel, /no models imported/i);
   assert.equal(state.settings.selectedVoiceId, 'af_heart');
-  assert.equal(state.settings.gpuLayers, 24);
+  assert.equal(state.settings.gpuLayers, 16);
   assert.equal(state.settings.fullDuplexBargeIn, false);
 });
 
@@ -266,8 +288,10 @@ test('check-in slots, RAM pressure, validation, and model import helpers work ac
   assert.equal(getRamPressure(1.4, 4.0).level, 'optimal');
   assert.equal(getRamPressure(2.8, 4.0).level, 'elevated');
   assert.equal(getRamPressure(3.5, 4.0).level, 'tight');
-  assert.equal(getRelativeNudgeHint('8:30 PM'), 'in 48m');
-  assert.equal(getRelativeNudgeHint('In 30 min'), null);
+  const fakeNow = new Date(2026, 11, 21, 19, 42, 0);
+  assert.equal(getRelativeNudgeHint('8:30 PM', fakeNow), 'in 48m');
+  assert.equal(getRelativeNudgeHint('9:15 PM', fakeNow), 'in 1h 33m');
+  assert.equal(getRelativeNudgeHint('In 30 min', fakeNow), null);
 
   assert.equal(validateQuickReply('   ').valid, false);
   assert.equal(validateQuickReply('ok').valid, true);
@@ -425,4 +449,208 @@ test('Phase A typed tools: create_task, fuzzy complete_task, delete_task confirm
   assert.equal(arrayParsed.actions.length, 2);
   assert.equal(arrayParsed.actions[0].action, 'set_goal');
   assert.equal(arrayParsed.actions[1].action, 'set_reminder');
+});
+
+test('schedule/reminder add, delete/cancel confirmation loop, and no hardcoded model presets', () => {
+  const initial = createInitialState();
+
+  // Add reminder at 11 AM
+  const added = processUserMessage(initial, 'add a reminder at 11 AM', '9:00 AM');
+  assert.equal(added.didMutateMemory, true);
+  assert.equal(added.action?.action, 'set_reminder');
+  assert.equal(added.nextState.reminders.length, 1);
+  assert.equal(added.nextState.reminders[0].timeLabel, '11:00 AM');
+
+  // Delete my 11 AM schedule -> requires confirmation
+  const askDelete = processUserMessage(added.nextState, 'delete my 11 AM schedule', '9:05 AM');
+  assert.equal(askDelete.didMutateMemory, false);
+  assert.ok(askDelete.pendingConfirmation);
+  assert.equal(askDelete.pendingConfirmation?.kind, 'cancel_reminder');
+
+  // Spoken/typed confirmation ("yes") cancels the reminder
+  const confirmed = processUserMessage(askDelete.nextState, 'yes', '9:06 AM');
+  assert.equal(confirmed.didMutateMemory, true);
+  assert.equal(confirmed.nextState.reminders[0].status, 'cancelled');
+
+  // Cancel generic "that reminder" reference
+  const addedAgain = processUserMessage(confirmed.nextState, 'add a schedule at 3 PM', '9:10 AM');
+  assert.equal(addedAgain.nextState.reminders.filter((r) => r.status === 'scheduled').length, 1);
+  const askCancelThat = processUserMessage(addedAgain.nextState, 'cancel that reminder', '9:11 AM');
+  assert.equal(askCancelThat.pendingConfirmation?.kind, 'cancel_reminder');
+  const confirmedThat = processUserMessage(askCancelThat.nextState, 'confirm', '9:12 AM');
+  assert.equal(confirmedThat.nextState.reminders.filter((r) => r.status === 'scheduled').length, 0);
+});
+
+test('inspector corner cases: noise fragments, relative/dotted times, dedupe, move reminder, plate query, completion synthesis', () => {
+  const initial = createInitialState();
+
+  // 1. STT noise & fragments -> zero DB write
+  for (const noise of ['Not', 'um', 'how', 'uhhh', '...', '  uhhh!  ']) {
+    const res = processUserMessage(initial, noise, '9:00 AM');
+    assert.equal(res.didMutateMemory, false, `Noise should not mutate memory: "${noise}"`);
+    assert.equal(res.nextState.spokenTimeline.length, initial.spokenTimeline.length);
+  }
+
+  // 2. Time extraction corner cases
+  assert.equal(extractTimeFromText('set reminder at 11 a.m.'), '11:00 AM');
+  assert.equal(extractTimeFromText('call at 8:30 p.m.'), '8:30 PM');
+  assert.equal(extractTimeFromText('put dentist tomorrow at 10:30'), '10:30 AM');
+  assert.equal(extractTimeFromText('remind me in 20 minutes'), 'In 20 min');
+  assert.equal(extractTimeFromText('remind me tomorrow morning'), '9:00 AM');
+
+  // 3. "put dentist tomorrow at 10:30" creates reminder
+  const dentist = processUserMessage(initial, 'put dentist tomorrow at 10:30', '9:05 AM');
+  assert.equal(dentist.didMutateMemory, true);
+  assert.equal(dentist.nextState.reminders[0].timeLabel, '10:30 AM');
+
+  // 4. Duplicate reminder prevention
+  const dup = executeAgentAction(
+    dentist.nextState,
+    { action: 'set_reminder', time: '10:30 AM', message: dentist.nextState.reminders[0].message },
+    '9:06 AM'
+  );
+  assert.equal(dup.didMutateMemory, false);
+  assert.equal(dup.nextState.reminders.length, dentist.nextState.reminders.length);
+
+  // 5. Move existing reminder ("move dinner reminder to 9 PM")
+  const dinner = processUserMessage(dentist.nextState, 'remind me dinner at 8:00 PM', '9:07 AM');
+  const countBeforeMove = dinner.nextState.reminders.length;
+  const moved = processUserMessage(dinner.nextState, 'move dinner reminder to 9 PM', '9:08 AM');
+  assert.equal(moved.didMutateMemory, true);
+  assert.equal(moved.nextState.reminders.length, countBeforeMove);
+  assert.equal(moved.nextState.reminders[0].timeLabel, '9:00 PM');
+
+  // 6. "what is on my plate today?" -> read-only query_tasks
+  const plate = processUserMessage(moved.nextState, 'what is on my plate today?', '9:10 AM');
+  assert.equal(plate.didMutateMemory, false);
+  assert.equal(plate.action?.action, 'query_tasks');
+
+  // 7. Completion synthesis when LLM replies in plain text with NO JSON
+  const synth = parseLlmResponse(
+    "Good to know. Let's move on to the next task.",
+    'I already finished the security midterm notes'
+  );
+  assert.equal(synth.action?.action, 'log_activity');
+  if (synth.action?.action === 'log_activity') {
+    assert.match(synth.action.summary, /security midterm notes/i);
+  }
+
+  // 8. Empty pendingConfirmation resolve stays safe
+  const emptyConfirm = resolvePendingConfirmation(initial, 'confirm', '9:15 AM');
+  assert.equal(emptyConfirm.didMutateMemory, false);
+  assert.equal(emptyConfirm.action, null);
+
+  // 9. add_schedule alias normalizes to set_reminder
+  const schedAlias = parseLlmResponse(
+    "Sure, I'll add the schedule at 3 PM.\n{\"action\":\"add_schedule\",\"time\":\"3:00 PM\"}",
+    'add a schedule at 3 PM'
+  );
+  assert.deepEqual(schedAlias.action, {
+    action: 'set_reminder',
+    time: '3:00 PM',
+    message: undefined,
+  });
+});
+
+test('Track 1-3 upgrades: undo, recurring/snooze, briefing, notes/RAG, quiz mode, focus timer, power guard', () => {
+  const initial = createInitialState();
+
+  // 1. Undo snapshot stack
+  const snap = createUndoSnapshot(initial, 'Delete test');
+  const afterDelete = forgetMemoryItem(initial, initial.memories[0].id);
+  assert.equal(afterDelete.memories.length, initial.memories.length - 1);
+  const restored = applyUndoSnapshot(afterDelete, snap);
+  assert.equal(restored.memories.length, initial.memories.length);
+
+  // 2. Recurring reminder rule detection & smart snooze
+  assert.equal(detectRepeatRule('remind me daily at 9 AM'), 'daily');
+  assert.equal(detectRepeatRule('remind me on weekdays at 8 AM'), 'weekdays');
+  assert.equal(detectRepeatRule('standup weekly at 10 AM'), 'weekly');
+  const snoozed = processUserMessage(initial, 'snooze 15 min', '9:00 AM');
+  assert.equal(snoozed.didMutateMemory, true);
+  assert.equal(snoozed.nextState.reminders[0].timeLabel, 'In 15 min');
+
+  // 3. Spoken Daily Briefing (deterministic, zero LLM latency)
+  const briefing = buildDailyBriefing(snoozed.nextState);
+  assert.match(briefing, /Top focus:/i);
+  assert.match(briefing, /Computer Security Midterm/i);
+
+  // 4. Task notes & Local RAG retrieval into buildLlmPrompt
+  const withNote = processUserMessage(
+    snoozed.nextState,
+    'add note to security midterm: focus on Kerberos tickets',
+    '9:05 AM'
+  );
+  assert.equal(withNote.didMutateMemory, true);
+  assert.equal(withNote.nextState.notes.length, 1);
+  const ragMatches = retrieveRelevantNotes('Kerberos', withNote.nextState.notes, 2);
+  assert.equal(ragMatches.length, 1);
+  const ragPrompt = buildLlmPrompt('explain Kerberos tickets', withNote.nextState);
+  assert.match(ragPrompt, /Kerberos/i);
+
+  // 5. Active Recall / Flashcard Quiz Mode + weak-topic follow-up reminder
+  const quizStart = startQuizSession(withNote.nextState, 'Computer Security');
+  assert.ok(quizStart.nextState.activeQuiz);
+  const q1 = evaluateQuizAnswer(quizStart.nextState, 'I do not remember', '9:10 AM');
+  assert.ok(q1.nextState.activeQuiz);
+  const q2 = evaluateQuizAnswer(q1.nextState, 'kdc service ticket authenticates', '9:11 AM');
+  assert.equal(q2.nextState.activeQuiz, null);
+  assert.ok(q2.scheduledReminder);
+  assert.match(q2.reply, /1\/2/);
+
+  // 6. Voice Focus Timer / Pomodoro
+  const started = startFocusTimer(q2.nextState, 'Security Midterm Review', 45);
+  assert.equal(started.nextState.focusTimer?.active, true);
+  const finished = completeFocusTimer(started.nextState, '9:55 AM');
+  assert.equal(finished.focusTimer, null);
+  assert.ok(
+    finished.spokenTimeline.some((e) => /Finished 45m focus block/i.test(e.summary))
+  );
+
+  // 7. Low-Power / Thermal Guard recommendation
+  assert.equal(getPowerRecommendation(true).recommendedGpuLayers, 0);
+  assert.equal(getPowerRecommendation(false).recommendedGpuLayers, 16);
+});
+
+test('Highest-value updates: dynamic note quiz, voice timer controls, backup JSON round-trip', () => {
+  const initial = createInitialState();
+
+  // 1. Direct voice timer routing ("start a 45 minute timer")
+  const timerRes = processUserMessage(initial, 'start a 45 minute timer for OS review', '10:00 AM');
+  assert.ok(timerRes.nextState.focusTimer?.active);
+  assert.equal(timerRes.nextState.focusTimer?.durationMinutes, 45);
+  const extended = extendFocusTimer(timerRes.nextState, 5);
+  assert.equal(extended.focusTimer?.durationMinutes, 50);
+  const cancelled = cancelFocusTimer(extended);
+  assert.equal(cancelled.focusTimer, null);
+
+  // 2. Dynamic quiz generation from user SQLite notes
+  const withNotes = processUserMessage(
+    initial,
+    'add note to Security Midterm: Kerberos uses TGT issued by KDC',
+    '10:05 AM'
+  );
+  const noteQs = buildQuestionsFromNotes(withNotes.nextState.notes, 'Security Midterm');
+  assert.equal(noteQs.length, 1);
+  assert.equal(noteQs[0].fromNote, true);
+  assert.match(noteQs[0].question, /Security Midterm/i);
+
+  const dynamicQuiz = startQuizSession(withNotes.nextState, 'Security Midterm');
+  assert.equal(dynamicQuiz.nextState.activeQuiz?.questions?.[0].fromNote, true);
+  const answerCorrect = evaluateQuizAnswer(
+    dynamicQuiz.nextState,
+    'Kerberos uses TGT and KDC',
+    '10:06 AM'
+  );
+  assert.equal(answerCorrect.nextState.activeQuiz?.score, 1);
+
+  // 3. JSON backup round-trip structure check
+  const exported = JSON.stringify({
+    tasks: withNotes.nextState.memories,
+    goals: withNotes.nextState.goals,
+    notes: withNotes.nextState.notes,
+  });
+  const parsed = parseJsonBackupForTest(exported);
+  assert.equal(parsed.tasks.length, withNotes.nextState.memories.length);
+  assert.equal(parsed.notes.length, 1);
 });

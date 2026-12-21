@@ -30,6 +30,7 @@ import {
   type TranscriptMessage,
 } from '../engine/agentEngine';
 import { AgentOrb } from '../components/AgentOrb';
+import { KoraStarBadge } from '../components/KoraStarBadge';
 import { COLORS } from '../theme/colors';
 
 interface LiveAgentScreenProps {
@@ -44,6 +45,12 @@ interface LiveAgentScreenProps {
   onEndOrResumeSession: () => void;
   onSendQuickReply: (text: string) => void;
   onConfirmPending?: (decision: 'confirm' | 'cancel') => void;
+  undoLabel?: string | null;
+  onUndoLast?: () => void;
+  timerRemainingSec?: number | null;
+  onExtendTimer?: () => void;
+  onCompleteTimer?: () => void;
+  onCancelTimer?: () => void;
   onOrbTap: () => void;
   onOpenMemory: () => void;
   onOpenEngine: () => void;
@@ -87,6 +94,12 @@ export function LiveAgentScreen({
   onEndOrResumeSession,
   onSendQuickReply,
   onConfirmPending,
+  undoLabel,
+  onUndoLast,
+  timerRemainingSec,
+  onExtendTimer,
+  onCompleteTimer,
+  onCancelTimer,
   onOrbTap,
   onOpenMemory,
   onOpenEngine,
@@ -181,9 +194,12 @@ export function LiveAgentScreen({
       {/* 1. Top Bar */}
       <View style={styles.header}>
         <View style={styles.headerLeft}>
-          <View style={styles.statusPill}>
-            <View style={[styles.statusDot, { backgroundColor: dotColor }]} />
-            <Text style={styles.statusText}>{getStatusLabel(store.voiceState)}</Text>
+          <View style={styles.identityRow}>
+            <KoraStarBadge size="md" variant="star" />
+            <View style={styles.statusPill}>
+              <View style={[styles.statusDot, { backgroundColor: isLive ? COLORS.liveDot : dotColor }]} />
+              <Text style={styles.statusText}>{getStatusLabel(store.voiceState)}</Text>
+            </View>
           </View>
 
           <View style={styles.badgeRow}>
@@ -250,6 +266,30 @@ export function LiveAgentScreen({
           onActivate={onOrbTap}
           size={composerOpen ? 160 : 216}
         />
+        {typeof timerRemainingSec === 'number' && timerRemainingSec >= 0 && (
+          <View style={styles.timerPill}>
+            <Text style={styles.timerPillText}>
+              {store.focusTimer?.label ?? 'Focus'} ·{' '}
+              {Math.floor(timerRemainingSec / 60)}:
+              {String(timerRemainingSec % 60).padStart(2, '0')}
+            </Text>
+            {onExtendTimer && (
+              <Pressable onPress={onExtendTimer} style={styles.timerActionBtn}>
+                <Text style={styles.timerActionText}>+5m</Text>
+              </Pressable>
+            )}
+            {onCompleteTimer && (
+              <Pressable onPress={onCompleteTimer} style={styles.timerActionBtn}>
+                <Text style={[styles.timerActionText, { color: COLORS.liveDot }]}>Done</Text>
+              </Pressable>
+            )}
+            {onCancelTimer && (
+              <Pressable onPress={onCancelTimer} style={styles.timerActionBtn}>
+                <X size={12} color={COLORS.textSubtle} strokeWidth={2.2} />
+              </Pressable>
+            )}
+          </View>
+        )}
       </View>
 
       {/* 3. Ephemeral Live Conversational Captions */}
@@ -274,6 +314,18 @@ export function LiveAgentScreen({
           </View>
         )}
       </ScrollView>
+
+      {/* Optional 1-Tap Undo Last Action Toast */}
+      {undoLabel && onUndoLast && (
+        <View style={styles.undoToast}>
+          <Text style={styles.undoToastText} numberOfLines={1}>
+            {undoLabel}
+          </Text>
+          <Pressable onPress={onUndoLast} style={styles.undoToastBtn}>
+            <Text style={styles.undoToastBtnText}>Undo</Text>
+          </Pressable>
+        </View>
+      )}
 
       {/* Optional Quick Confirmation Bar for Destructive/Ambiguous Voice Actions */}
       {store.pendingConfirmation && onConfirmPending && (
@@ -442,6 +494,11 @@ const styles = StyleSheet.create({
     flex: 1,
     gap: 6,
   },
+  identityRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
   statusPill: {
     alignSelf: 'flex-start',
     flexDirection: 'row',
@@ -587,6 +644,63 @@ const styles = StyleSheet.create({
     lineHeight: 20,
     fontStyle: 'italic',
     color: COLORS.textSecondary,
+  },
+  timerPill: {
+    marginTop: 6,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 12,
+    paddingVertical: 5,
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: COLORS.borderActive,
+    backgroundColor: 'rgba(217,70,239,0.14)',
+  },
+  timerPillText: {
+    fontSize: 11.5,
+    fontWeight: '600',
+    color: COLORS.accentPearl,
+  },
+  timerActionBtn: {
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 6,
+    backgroundColor: 'rgba(255,255,255,0.08)',
+  },
+  timerActionText: {
+    fontSize: 10,
+    fontWeight: '600',
+    color: COLORS.textSecondary,
+  },
+  undoToast: {
+    marginTop: 6,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: COLORS.borderSubtle,
+    backgroundColor: COLORS.surfaceElevated,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+  },
+  undoToastText: {
+    flex: 1,
+    fontSize: 11.5,
+    color: COLORS.textSecondary,
+  },
+  undoToastBtn: {
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 8,
+    backgroundColor: 'rgba(217,70,239,0.22)',
+  },
+  undoToastBtnText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: COLORS.accentPearl,
   },
   confirmStrip: {
     marginTop: 6,

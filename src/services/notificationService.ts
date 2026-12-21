@@ -2,7 +2,31 @@ import * as Notifications from 'expo-notifications';
 import {
   parseTimeLabelToHourMinute,
   type CheckInSlot,
+  type RepeatRule,
 } from '../engine/agentEngine';
+
+export const REMINDER_CATEGORY_ID = 'kora_reminder_actions';
+export const ACTION_SNOOZE_15 = 'snooze_15m';
+export const ACTION_MARK_DONE = 'mark_done';
+
+export async function registerNotificationCategories(): Promise<void> {
+  try {
+    await Notifications.setNotificationCategoryAsync(REMINDER_CATEGORY_ID, [
+      {
+        identifier: ACTION_SNOOZE_15,
+        buttonTitle: 'Snooze 15m',
+        options: { opensAppToForeground: false },
+      },
+      {
+        identifier: ACTION_MARK_DONE,
+        buttonTitle: 'Mark Done',
+        options: { opensAppToForeground: true },
+      },
+    ]);
+  } catch (err) {
+    console.warn('[Notifications] Failed to register categories:', err);
+  }
+}
 
 Notifications.setNotificationHandler({
   handleNotification: async () => ({
@@ -79,7 +103,8 @@ export async function syncDailyCheckInNotifications(
 export async function scheduleReminderNotification(
   timeLabel: string,
   message?: string,
-  reminderId?: string
+  reminderId?: string,
+  repeatRule: RepeatRule = 'none'
 ): Promise<string | null> {
   try {
     const hasPermission = await requestNotificationPermissions();
@@ -95,7 +120,8 @@ export async function scheduleReminderNotification(
         content: {
           title: 'Kora Reminder',
           body,
-          data: { kind: 'voice_reminder', reminderId },
+          data: { kind: 'voice_reminder', reminderId, repeatRule },
+          categoryIdentifier: REMINDER_CATEGORY_ID,
           sound: true,
         },
         trigger: {
@@ -109,6 +135,65 @@ export async function scheduleReminderNotification(
     const parsed = parseTimeLabelToHourMinute(timeLabel);
     if (!parsed) return null;
 
+    if (repeatRule === 'daily') {
+      return await Notifications.scheduleNotificationAsync({
+        content: {
+          title: 'Kora Daily Reminder',
+          body,
+          data: { kind: 'voice_reminder', reminderId, repeatRule },
+          categoryIdentifier: REMINDER_CATEGORY_ID,
+          sound: true,
+        },
+        trigger: {
+          type: Notifications.SchedulableTriggerInputTypes.DAILY,
+          hour: parsed.hour,
+          minute: parsed.minute,
+        },
+      });
+    }
+
+    if (repeatRule === 'weekdays') {
+      // Expo WEEKLY weekday: 1 = Sunday, 2 = Monday ... 6 = Friday, 7 = Saturday
+      let firstId: string | null = null;
+      for (const weekday of [2, 3, 4, 5, 6]) {
+        const id = await Notifications.scheduleNotificationAsync({
+          content: {
+            title: 'Kora Weekday Reminder',
+            body,
+            data: { kind: 'voice_reminder', reminderId, repeatRule, weekday },
+            categoryIdentifier: REMINDER_CATEGORY_ID,
+            sound: true,
+          },
+          trigger: {
+            type: Notifications.SchedulableTriggerInputTypes.WEEKLY,
+            weekday,
+            hour: parsed.hour,
+            minute: parsed.minute,
+          },
+        });
+        if (!firstId) firstId = id;
+      }
+      return firstId;
+    }
+
+    if (repeatRule === 'weekly') {
+      return await Notifications.scheduleNotificationAsync({
+        content: {
+          title: 'Kora Weekly Reminder',
+          body,
+          data: { kind: 'voice_reminder', reminderId, repeatRule },
+          categoryIdentifier: REMINDER_CATEGORY_ID,
+          sound: true,
+        },
+        trigger: {
+          type: Notifications.SchedulableTriggerInputTypes.WEEKLY,
+          weekday: new Date().getDay() + 1,
+          hour: parsed.hour,
+          minute: parsed.minute,
+        },
+      });
+    }
+
     const now = new Date();
     const target = new Date();
     target.setHours(parsed.hour, parsed.minute, 0, 0);
@@ -120,7 +205,8 @@ export async function scheduleReminderNotification(
       content: {
         title: 'Kora Reminder',
         body,
-        data: { kind: 'voice_reminder', reminderId },
+        data: { kind: 'voice_reminder', reminderId, repeatRule },
+        categoryIdentifier: REMINDER_CATEGORY_ID,
         sound: true,
       },
       trigger: {
@@ -132,6 +218,14 @@ export async function scheduleReminderNotification(
     console.warn('[Notifications] Failed to schedule reminder:', err);
     return null;
   }
+}
+
+export async function scheduleSnoozeNotification(
+  message: string,
+  reminderId?: string,
+  minutes = 15
+): Promise<string | null> {
+  return scheduleReminderNotification(`In ${minutes} min`, message, reminderId, 'none');
 }
 
 export async function cancelScheduledNotification(

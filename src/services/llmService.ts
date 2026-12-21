@@ -94,43 +94,55 @@ class LlmService {
     }
 
     // 2. Initialize llama.rn with safe iPhone 11 (A13, 4 GB RAM) settings
-    // gpuLayers defaults to 24 (safe Metal partial offload) and use_mlock is strictly false
-    const safeGpuLayers = Math.max(0, Math.min(99, Math.round(options?.gpuLayers ?? 24)));
+    // Try requested GPU layers first, then safe fallback steps (e.g. 16 -> 0 CPU-only)
+    const requestedGpu = Math.max(0, Math.min(99, Math.round(options?.gpuLayers ?? 16)));
+    const gpuAttempts: number[] = [requestedGpu];
+    if (requestedGpu > 16) gpuAttempts.push(16);
+    if (!gpuAttempts.includes(0)) gpuAttempts.push(0);
+
     const normalizedPath = fileUri.replace(/^file:\/\//, '');
-    const initStart = Date.now();
+    let lastInitError: unknown = null;
 
-    try {
-      const ctx = await initLlama({
-        model: normalizedPath,
-        n_ctx: safeContextLength,
-        n_threads: 4,
-        n_gpu_layers: safeGpuLayers,
-        use_mlock: false,
-      });
+    for (const attemptGpu of gpuAttempts) {
+      const initStart = Date.now();
+      try {
+        const ctx = await initLlama({
+          model: normalizedPath,
+          n_ctx: safeContextLength,
+          n_threads: 4,
+          n_gpu_layers: attemptGpu,
+          use_mlock: false,
+        });
 
-      if (!ctx) {
-        throw new Error('initLlama returned an empty context handle.');
+        if (!ctx) {
+          throw new Error('initLlama returned an empty context handle.');
+        }
+
+        this.lastInitMs = Math.max(1, Date.now() - initStart);
+        this.context = ctx;
+        this.loadedFileUri = fileUri;
+        this.loadedContextLength = safeContextLength;
+        this.status = 'loaded';
+        this.lastError =
+          attemptGpu !== requestedGpu
+            ? `Loaded with GPU layer fallback (${requestedGpu} → ${attemptGpu}).`
+            : null;
+        return { ok: true, status: 'loaded', error: this.lastError };
+      } catch (err) {
+        lastInitError = err;
+        console.warn(`[llama.rn] initLlama failed at n_gpu_layers=${attemptGpu}:`, err);
       }
-
-      this.lastInitMs = Math.max(1, Date.now() - initStart);
-      this.context = ctx;
-      this.loadedFileUri = fileUri;
-      this.loadedContextLength = safeContextLength;
-      this.status = 'loaded';
-      this.lastError = null;
-      return { ok: true, status: 'loaded', error: null };
-    } catch (err) {
-      this.context = null;
-      this.loadedFileUri = null;
-      this.lastInitMs = null;
-      this.status = 'error';
-      this.lastError =
-        err instanceof Error
-          ? err.message
-          : 'Failed to initialize llama.rn context in RAM.';
-      console.warn('[llama.rn] loadModel error:', err);
-      return { ok: false, status: this.status, error: this.lastError };
     }
+
+    this.context = null;
+    this.loadedFileUri = null;
+    this.lastInitMs = null;
+    this.status = 'error';
+    this.lastError =
+      lastInitError instanceof Error
+        ? lastInitError.message
+        : 'Failed to initialize llama.rn context in RAM.';
+    return { ok: false, status: this.status, error: this.lastError };
   }
 
   /**
@@ -167,7 +179,7 @@ class LlmService {
     }
   }
 
-  async generateResponse(prompt: string, maxTokens = 96): Promise<LlmGenerationResult> {
+  async generateResponse(prompt: string, maxTokens = 64): Promise<LlmGenerationResult> {
     if (!this.context || this.status !== 'loaded') {
       throw new Error('Local GGUF model is not loaded.');
     }

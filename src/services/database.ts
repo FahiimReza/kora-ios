@@ -13,7 +13,9 @@ import {
   type MemoryItem,
   type ReminderItem,
   type ReminderStatus,
+  type RepeatRule,
   type SpokenLogEntry,
+  type StudyNote,
   type TrackingContext,
 } from '../engine/agentEngine';
 
@@ -58,8 +60,17 @@ interface ReminderRow {
   message: string;
   status: string;
   notification_id: string | null;
+  repeat_rule?: string | null;
   created_at: number;
   fired_at: number | null;
+}
+
+interface NoteRow {
+  id: string;
+  task_id: string | null;
+  title: string;
+  content: string;
+  created_at: number;
 }
 
 interface CheckInRow {
@@ -123,14 +134,29 @@ function mapReminderRow(row: ReminderRow): ReminderItem {
     row.status === 'scheduled' || row.status === 'fired' || row.status === 'cancelled'
       ? row.status
       : 'scheduled';
+  const repeatRule: RepeatRule =
+    row.repeat_rule === 'daily' || row.repeat_rule === 'weekdays' || row.repeat_rule === 'weekly'
+      ? row.repeat_rule
+      : 'none';
   return {
     id: row.id,
     timeLabel: row.time_label,
     message: row.message,
     status,
     notificationId: row.notification_id,
+    repeatRule,
     createdAt: row.created_at,
     firedAt: row.fired_at,
+  };
+}
+
+function mapNoteRow(row: NoteRow): StudyNote {
+  return {
+    id: row.id,
+    taskId: row.task_id,
+    title: row.title,
+    content: row.content,
+    createdAt: row.created_at,
   };
 }
 
@@ -144,8 +170,16 @@ async function ensureTaskColumns(db: SQLite.SQLiteDatabase): Promise<void> {
     if (!names.has('completed_at')) {
       await db.execAsync('ALTER TABLE tasks ADD COLUMN completed_at TEXT;');
     }
+
+    const remColumns = await db.getAllAsync<{ name: string }>('PRAGMA table_info(reminders);');
+    const remNames = new Set(remColumns.map((c) => c.name));
+    if (!remNames.has('repeat_rule')) {
+      await db.execAsync(
+        "ALTER TABLE reminders ADD COLUMN repeat_rule TEXT NOT NULL DEFAULT 'none';"
+      );
+    }
   } catch (err) {
-    console.warn('[SQLite] Task column migration skipped:', err);
+    console.warn('[SQLite] Column migration skipped:', err);
   }
 }
 
@@ -191,8 +225,17 @@ export async function initDatabase(): Promise<void> {
       message TEXT NOT NULL,
       status TEXT NOT NULL DEFAULT 'scheduled',
       notification_id TEXT,
+      repeat_rule TEXT NOT NULL DEFAULT 'none',
       created_at INTEGER NOT NULL,
       fired_at INTEGER
+    );
+
+    CREATE TABLE IF NOT EXISTS notes (
+      id TEXT PRIMARY KEY NOT NULL,
+      task_id TEXT,
+      title TEXT NOT NULL,
+      content TEXT NOT NULL,
+      created_at INTEGER NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS checkins (
@@ -243,7 +286,10 @@ export async function loadStoreFromDb(): Promise<AgentStore> {
       'SELECT id, title, target_label, status, created_at, updated_at FROM goals ORDER BY updated_at DESC;'
     );
     const reminderRows = await db.getAllAsync<ReminderRow>(
-      'SELECT id, time_label, message, status, notification_id, created_at, fired_at FROM reminders ORDER BY created_at DESC;'
+      'SELECT id, time_label, message, status, notification_id, repeat_rule, created_at, fired_at FROM reminders ORDER BY created_at DESC;'
+    );
+    const noteRows = await db.getAllAsync<NoteRow>(
+      'SELECT id, task_id, title, content, created_at FROM notes ORDER BY created_at DESC;'
     );
     const checkInRows = await db.getAllAsync<CheckInRow>(
       'SELECT id, time_label, enabled, is_custom FROM checkins;'
@@ -266,6 +312,7 @@ export async function loadStoreFromDb(): Promise<AgentStore> {
     const memories: MemoryItem[] = taskRows.map(mapTaskRow);
     const goals: GoalItem[] = goalRows.map(mapGoalRow);
     const reminders: ReminderItem[] = reminderRows.map(mapReminderRow);
+    const notes: StudyNote[] = noteRows.map(mapNoteRow);
 
     const checkInSlots: CheckInSlot[] =
       checkInRows.length > 0
@@ -306,11 +353,15 @@ export async function loadStoreFromDb(): Promise<AgentStore> {
       memories,
       goals,
       reminders,
+      notes,
       spokenTimeline,
       dayBlocks: Array.isArray(dayBlocks) && dayBlocks.length > 0 ? dayBlocks : fallback.dayBlocks,
       settings,
       nudgeCursor,
       pendingConfirmation: null,
+      activeQuiz: null,
+      focusTimer: null,
+      lowPowerMode: false,
     };
   } catch (err) {
     console.warn('[SQLite] Failed to load store, falling back to defaults:', err);
@@ -373,17 +424,28 @@ export async function syncStoreToDb(store: AgentStore): Promise<void> {
       for (const reminder of store.reminders) {
         await db.runAsync(
           `INSERT OR REPLACE INTO reminders
-           (id, time_label, message, status, notification_id, created_at, fired_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?);`,
+           (id, time_label, message, status, notification_id, repeat_rule, created_at, fired_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?);`,
           [
             reminder.id,
             reminder.timeLabel,
             reminder.message,
             reminder.status,
             reminder.notificationId ?? null,
+            reminder.repeatRule ?? 'none',
             reminder.createdAt,
             reminder.firedAt ?? null,
           ]
+        );
+      }
+
+      await db.runAsync('DELETE FROM notes;');
+      for (const note of store.notes) {
+        await db.runAsync(
+          `INSERT OR REPLACE INTO notes
+           (id, task_id, title, content, created_at)
+           VALUES (?, ?, ?, ?, ?);`,
+          [note.id, note.taskId ?? null, note.title, note.content, note.createdAt]
         );
       }
 
@@ -580,6 +642,17 @@ export async function cancelReminder(id: string): Promise<void> {
   await db.runAsync('UPDATE reminders SET status = ? WHERE id = ?;', ['cancelled', id]);
 }
 
+export async function updateReminderNotificationId(
+  id: string,
+  notificationId: string | null
+): Promise<void> {
+  const db = await getDb();
+  await db.runAsync('UPDATE reminders SET notification_id = ? WHERE id = ?;', [
+    notificationId,
+    id,
+  ]);
+}
+
 export async function markReminderFired(id: string): Promise<void> {
   const db = await getDb();
   await db.runAsync('UPDATE reminders SET status = ?, fired_at = ? WHERE id = ?;', [
@@ -595,6 +668,39 @@ export async function listReminders(): Promise<ReminderItem[]> {
     'SELECT id, time_label, message, status, notification_id, created_at, fired_at FROM reminders ORDER BY created_at DESC;'
   );
   return rows.map(mapReminderRow);
+}
+
+export async function createNote(
+  title: string,
+  content: string,
+  taskId: string | null = null
+): Promise<StudyNote> {
+  const note: StudyNote = {
+    id: `note-${Date.now()}`,
+    taskId,
+    title: title.trim() || 'Study Note',
+    content: content.trim(),
+    createdAt: Date.now(),
+  };
+  const db = await getDb();
+  await db.runAsync(
+    'INSERT OR REPLACE INTO notes (id, task_id, title, content, created_at) VALUES (?, ?, ?, ?, ?);',
+    [note.id, note.taskId ?? null, note.title, note.content, note.createdAt]
+  );
+  return note;
+}
+
+export async function listNotes(): Promise<StudyNote[]> {
+  const db = await getDb();
+  const rows = await db.getAllAsync<NoteRow>(
+    'SELECT id, task_id, title, content, created_at FROM notes ORDER BY created_at DESC;'
+  );
+  return rows.map(mapNoteRow);
+}
+
+export async function deleteNoteById(id: string): Promise<void> {
+  const db = await getDb();
+  await db.runAsync('DELETE FROM notes WHERE id = ?;', [id]);
 }
 
 export async function syncCheckIns(slots: CheckInSlot[]): Promise<void> {

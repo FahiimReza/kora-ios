@@ -12,3 +12,6 @@ Payload/
 .env*.local
 models/
 *.gguf
+*.zip
+.aistudio/
+bun.lock

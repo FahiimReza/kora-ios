@@ -1,9 +1,11 @@
 import type {
+  ActiveQuizState,
   AgentAction,
   AgentStore,
   AgentVoiceState,
   CheckInSlot,
   DayBlock,
+  FocusTimerState,
   FuzzyMatchResult,
   GoalItem,
   GoalStatus,
@@ -12,81 +14,40 @@ import type {
   ParsedLlmResponse,
   PendingConfirmation,
   ProcessReplyResult,
+  QuizQuestionItem,
   RamPressureLevel,
   ReminderItem,
+  RepeatRule,
   SpokenLogEntry,
+  StudyNote,
   TrackingContext,
   TranscriptMessage,
+  UndoSnapshot,
   VoiceProfile,
 } from './types';
 
 export * from './types';
 
-export const LOCAL_MODELS: LocalModelOption[] = [
-  {
-    id: 'qwen2.5-0.5b-q4',
-    name: 'Qwen2.5-0.5B-Instruct (Q4_K_M)',
-    quantization: 'Q4_K_M',
-    sizeMb: 412,
+/**
+ * No hardcoded downloadable/selectable model presets.
+ * Only real .gguf files imported into app storage are listed at runtime.
+ */
+export const LOCAL_MODELS: LocalModelOption[] = [];
+
+export function createEmptyModelPlaceholder(): LocalModelOption {
+  return {
+    id: 'none',
+    name: 'No model imported',
+    quantization: '—',
+    sizeMb: 0,
     contextLength: 1024,
-    ramUsedGb: 1.4,
+    ramUsedGb: 0,
     ramTotalGb: 4.0,
-    statusLabel: 'Not imported · Recommended for 4 GB RAM',
-    isCatalogPreset: true,
-    recommendedGpuLayers: 24,
-  },
-  {
-    id: 'qwen2.5-1.5b-q4',
-    name: 'Qwen2.5-1.5B-Instruct (Q4_K_M)',
-    quantization: 'Q4_K_M',
-    sizeMb: 940,
-    contextLength: 1024,
-    ramUsedGb: 2.7,
-    ramTotalGb: 4.0,
-    statusLabel: 'Not imported · Elevated RAM on iPhone 11',
-    isCatalogPreset: true,
-    ramWarning: 'iPhone 11 (4 GB RAM): use n_ctx 1024, GPU 16, use_mlock false. Close background apps.',
-    recommendedGpuLayers: 16,
-  },
-  {
-    id: 'qwen2.5-1.5b-iq4xs',
-    name: 'Qwen2.5-1.5B-Instruct (IQ4_XS / Q4_0)',
-    quantization: 'IQ4_XS',
-    sizeMb: 860,
-    contextLength: 1024,
-    ramUsedGb: 2.5,
-    ramTotalGb: 4.0,
-    statusLabel: 'Not imported · Lighter 1.5B quant for A13',
-    isCatalogPreset: true,
-    ramWarning: 'iPhone 11 (4 GB RAM): lighter 1.5B option. Keep n_ctx at 1024 (max 1536).',
-    recommendedGpuLayers: 16,
-  },
-  {
-    id: 'llama-3.2-1b-q4',
-    name: 'Llama-3.2-1B-Instruct (Q4_K_M)',
-    quantization: 'Q4_K_M',
-    sizeMb: 768,
-    contextLength: 1024,
-    ramUsedGb: 2.8,
-    ramTotalGb: 4.0,
-    statusLabel: 'Not imported · Import .gguf from Files',
-    isCatalogPreset: true,
-    recommendedGpuLayers: 16,
-  },
-  {
-    id: 'phi-3.5-mini-q4',
-    name: 'Phi-3.5-Mini-3.8B (Q4_K_S)',
-    quantization: 'Q4_K_S',
-    sizeMb: 2180,
-    contextLength: 1024,
-    ramUsedGb: 3.5,
-    ramTotalGb: 4.0,
-    statusLabel: 'Not imported · Heavy for 4 GB RAM',
-    isCatalogPreset: true,
-    ramWarning: 'High OOM risk on 4 GB RAM devices.',
-    recommendedGpuLayers: 0,
-  },
-];
+    statusLabel: 'No models imported yet — Import .gguf',
+    fileUri: undefined,
+    isCatalogPreset: false,
+  };
+}
 
 export const KOKORO_VOICE_PRESETS: VoiceProfile[] = [
   {
@@ -496,6 +457,7 @@ export function createInitialState(): AgentStore {
     ],
     goals: [],
     reminders: [],
+    notes: [],
     spokenTimeline: [
       {
         id: 'log-1',
@@ -537,7 +499,7 @@ export function createInitialState(): AgentStore {
       },
     ],
     settings: {
-      activeModel: LOCAL_MODELS[0],
+      activeModel: createEmptyModelPlaceholder(),
       selectedVoiceId: KOKORO_VOICE_PRESETS[0].id,
       continuousHandsFree: true,
       fullDuplexBargeIn: false,
@@ -545,11 +507,330 @@ export function createInitialState(): AgentStore {
       proactiveNudges: true,
       checkInSlots: DEFAULT_CHECK_IN_SLOTS.map((slot) => ({ ...slot })),
       speakerMuted: false,
-      gpuLayers: 24,
+      gpuLayers: 16,
       contextLength: 1024,
     },
     nudgeCursor: 0,
     pendingConfirmation: null,
+    activeQuiz: null,
+    focusTimer: null,
+    lowPowerMode: false,
+  };
+}
+
+export const MAX_UNDO_SNAPSHOTS = 5;
+
+export function createUndoSnapshot(state: AgentStore, label: string): UndoSnapshot {
+  return {
+    id: `undo-${Date.now()}`,
+    label,
+    timestamp: Date.now(),
+    memories: state.memories.map((m) => ({ ...m })),
+    goals: state.goals.map((g) => ({ ...g })),
+    reminders: state.reminders.map((r) => ({ ...r })),
+    notes: state.notes.map((n) => ({ ...n })),
+    spokenTimeline: state.spokenTimeline.map((e) => ({ ...e })),
+    tracking: { ...state.tracking },
+  };
+}
+
+export function applyUndoSnapshot(state: AgentStore, snapshot: UndoSnapshot): AgentStore {
+  return {
+    ...state,
+    memories: snapshot.memories.map((m) => ({ ...m })),
+    goals: snapshot.goals.map((g) => ({ ...g })),
+    reminders: snapshot.reminders.map((r) => ({ ...r })),
+    notes: snapshot.notes.map((n) => ({ ...n })),
+    spokenTimeline: snapshot.spokenTimeline.map((e) => ({ ...e })),
+    tracking: { ...snapshot.tracking },
+    pendingConfirmation: null,
+  };
+}
+
+export function detectRepeatRule(text: string): RepeatRule {
+  const lower = text.toLowerCase();
+  if (/\b(every\s*day|daily)\b/.test(lower)) return 'daily';
+  if (/\b(weekdays?|monday\s+to\s+friday|mon-fri)\b/.test(lower)) return 'weekdays';
+  if (/\b(every\s*week|weekly)\b/.test(lower)) return 'weekly';
+  return 'none';
+}
+
+export function retrieveRelevantNotes(
+  query: string,
+  notes: StudyNote[],
+  maxCount = 2
+): StudyNote[] {
+  if (!notes || notes.length === 0) return [];
+  const matches = findMatchingItems(query, notes, (n) => `${n.title} ${n.content}`);
+  return matches.slice(0, maxCount).map((m) => m.item);
+}
+
+export function buildDailyBriefing(state: AgentStore): string {
+  const openHigh = state.memories
+    .filter((m) => !m.completed)
+    .sort((a, b) => (a.priority === 'high' ? -1 : b.priority === 'high' ? 1 : 0))
+    .slice(0, 2);
+  const activeGoals = state.goals.filter((g) => g.status === 'active').slice(0, 2);
+  const scheduled = state.reminders.filter((r) => r.status === 'scheduled').slice(0, 2);
+
+  const parts: string[] = [];
+  if (openHigh.length > 0) {
+    parts.push(
+      `Top focus: ${openHigh.map((t) => `${t.title} (${t.countdownLabel})`).join(', ')}.`
+    );
+  } else {
+    parts.push('No open urgent tasks right now.');
+  }
+  if (activeGoals.length > 0) {
+    parts.push(`Active goals: ${activeGoals.map((g) => g.title).join(', ')}.`);
+  }
+  if (scheduled.length > 0) {
+    parts.push(
+      `Reminders: ${scheduled.map((r) => `${r.timeLabel} ${r.message}`).join(', ')}.`
+    );
+  }
+  return parts.join(' ');
+}
+
+const QUIZ_BANK: Array<{ topicMatch: RegExp; q: string; keywords: string[]; label: string }> = [
+  {
+    topicMatch: /security|crypto|kerberos|access/i,
+    label: 'Kerberos tickets',
+    q: 'In Kerberos, what is the role of the Ticket Granting Ticket (TGT)?',
+    keywords: ['authenticate', 'kdc', 'tgs', 'service ticket', 'token'],
+  },
+  {
+    topicMatch: /security|crypto|kerberos|access/i,
+    label: 'Asymmetric crypto',
+    q: 'In public-key encryption, which key is used to verify a digital signature?',
+    keywords: ['public', 'public key', 'sender'],
+  },
+  {
+    topicMatch: /algo|algorithm|dp|dynamic/i,
+    label: 'Dynamic programming',
+    q: 'What two properties must a problem have for dynamic programming to apply?',
+    keywords: ['optimal substructure', 'overlapping', 'subproblem'],
+  },
+  {
+    topicMatch: /linear|algebra|eigen/i,
+    label: 'Eigenvalues',
+    q: 'For an eigenvector v and eigenvalue lambda of matrix A, what equation holds?',
+    keywords: ['av', 'lambda', 'scalar', 'equal'],
+  },
+];
+
+export function buildQuestionsFromNotes(
+  notes: StudyNote[],
+  topic: string
+): QuizQuestionItem[] {
+  if (!notes || notes.length === 0) return [];
+  const matching = retrieveRelevantNotes(topic, notes, 3);
+  const source = matching.length > 0 ? matching : notes.slice(0, 2);
+
+  return source
+    .filter((note) => note.content.trim().length >= 6)
+    .map((note) => {
+      const keywords = tokenizeForMatch(note.content).slice(0, 5);
+      return {
+        label: note.title,
+        question: `From your note "${note.title}", what key points should you remember?`,
+        keywords: keywords.length > 0 ? keywords : [note.title.toLowerCase()],
+        fromNote: true,
+      };
+    });
+}
+
+export function startQuizSession(state: AgentStore, topic: string): {
+  nextState: AgentStore;
+  reply: string;
+} {
+  const noteQuestions = buildQuestionsFromNotes(state.notes ?? [], topic);
+  const staticPool: QuizQuestionItem[] = QUIZ_BANK.filter((item) =>
+    item.topicMatch.test(topic)
+  ).map((item) => ({
+    label: item.label,
+    question: item.q,
+    keywords: item.keywords,
+  }));
+
+  const selected: QuizQuestionItem[] = [...noteQuestions];
+  for (const q of staticPool.length > 0 ? staticPool : QUIZ_BANK.slice(0, 2).map((i) => ({ label: i.label, question: i.q, keywords: i.keywords }))) {
+    if (selected.length >= 2) break;
+    selected.push(q);
+  }
+  if (selected.length === 0) {
+    selected.push({
+      label: QUIZ_BANK[0].label,
+      question: QUIZ_BANK[0].q,
+      keywords: QUIZ_BANK[0].keywords,
+    });
+  }
+
+  const first = selected[0];
+  const quiz: ActiveQuizState = {
+    topic: topic.trim() || 'Study Review',
+    currentIndex: 0,
+    totalQuestions: selected.length,
+    score: 0,
+    weakTopics: [],
+    awaitingAnswer: true,
+    currentQuestion: first.question,
+    currentAnswerKeywords: first.keywords,
+    questions: selected,
+  };
+  return {
+    nextState: { ...state, activeQuiz: quiz },
+    reply: `Quiz started on ${quiz.topic}. Question 1: ${first.question}`,
+  };
+}
+
+export function evaluateQuizAnswer(
+  state: AgentStore,
+  userAnswer: string,
+  nowLabel: string = formatCurrentTime()
+): { nextState: AgentStore; reply: string; scheduledReminder: ReminderItem | null } {
+  const quiz = state.activeQuiz;
+  if (!quiz) {
+    return {
+      nextState: state,
+      reply: 'No active quiz right now.',
+      scheduledReminder: null,
+    };
+  }
+  const lower = userAnswer.toLowerCase();
+  const matched = quiz.currentAnswerKeywords.some((kw) => lower.includes(kw));
+  const nextScore = matched ? quiz.score + 1 : quiz.score;
+
+  const selected: QuizQuestionItem[] =
+    quiz.questions && quiz.questions.length > 0
+      ? quiz.questions
+      : QUIZ_BANK.slice(0, 2).map((item) => ({
+          label: item.label,
+          question: item.q,
+          keywords: item.keywords,
+        }));
+  const currentMeta = selected[quiz.currentIndex] ?? selected[0];
+  const weakTopics = matched
+    ? quiz.weakTopics
+    : [...quiz.weakTopics, currentMeta.label];
+
+  const nextIdx = quiz.currentIndex + 1;
+  if (nextIdx >= selected.length) {
+    let scheduledReminder: ReminderItem | null = null;
+    let nextReminders = state.reminders;
+    if (weakTopics.length > 0) {
+      scheduledReminder = {
+        id: `rem-quiz-${Date.now()}`,
+        timeLabel: 'In 30 min',
+        message: `Review weak quiz topic: ${weakTopics[0]}`,
+        status: 'scheduled',
+        repeatRule: 'none',
+        createdAt: Date.now(),
+      };
+      nextReminders = [scheduledReminder, ...state.reminders];
+    }
+    const logEntry: SpokenLogEntry = {
+      id: `log-quiz-${Date.now()}`,
+      timeLabel: nowLabel,
+      summary: `Completed ${quiz.topic} quiz (${nextScore}/${selected.length})`,
+    };
+    return {
+      nextState: {
+        ...state,
+        activeQuiz: null,
+        reminders: nextReminders,
+        spokenTimeline: [...state.spokenTimeline, logEntry],
+      },
+      reply:
+        weakTopics.length > 0
+          ? `${matched ? 'Correct!' : 'Close.'} Final score ${nextScore}/${selected.length}. Scheduled a review reminder for ${weakTopics[0]} in 30 minutes.`
+          : `${matched ? 'Correct!' : 'Close.'} Final score ${nextScore}/${selected.length}. Solid recall!`,
+      scheduledReminder,
+    };
+  }
+
+  const nextQ = selected[nextIdx];
+  return {
+    nextState: {
+      ...state,
+      activeQuiz: {
+        ...quiz,
+        currentIndex: nextIdx,
+        score: nextScore,
+        weakTopics,
+        currentQuestion: nextQ.question,
+        currentAnswerKeywords: nextQ.keywords,
+        questions: selected,
+      },
+    },
+    reply: `${matched ? 'Nice, correct!' : 'Not quite—worth reviewing.'} Question ${nextIdx + 1}: ${nextQ.question}`,
+    scheduledReminder: null,
+  };
+}
+
+export function startFocusTimer(
+  state: AgentStore,
+  label: string,
+  durationMinutes = 45
+): { nextState: AgentStore; timer: FocusTimerState; reply: string } {
+  const safeMin = Math.max(1, Math.min(180, Math.round(durationMinutes)));
+  const now = Date.now();
+  const timer: FocusTimerState = {
+    id: `timer-${now}`,
+    label: label.trim() || 'Focus Block',
+    durationMinutes: safeMin,
+    startedAt: now,
+    endsAt: now + safeMin * 60 * 1000,
+    active: true,
+  };
+  return {
+    timer,
+    nextState: {
+      ...state,
+      focusTimer: timer,
+      tracking: { ...state.tracking, activity: timer.label },
+    },
+    reply: `Started a ${safeMin}-minute focus timer for ${timer.label}.`,
+  };
+}
+
+export function extendFocusTimer(state: AgentStore, extraMinutes = 5): AgentStore {
+  const timer = state.focusTimer;
+  if (!timer || !timer.active) return state;
+  const addMs = Math.max(1, Math.round(extraMinutes)) * 60 * 1000;
+  return {
+    ...state,
+    focusTimer: {
+      ...timer,
+      durationMinutes: timer.durationMinutes + Math.max(1, Math.round(extraMinutes)),
+      endsAt: Math.max(Date.now(), timer.endsAt) + addMs,
+    },
+  };
+}
+
+export function cancelFocusTimer(state: AgentStore): AgentStore {
+  if (!state.focusTimer) return state;
+  return {
+    ...state,
+    focusTimer: null,
+  };
+}
+
+export function completeFocusTimer(
+  state: AgentStore,
+  nowLabel: string = formatCurrentTime()
+): AgentStore {
+  const timer = state.focusTimer;
+  if (!timer) return state;
+  const entry: SpokenLogEntry = {
+    id: `log-timer-${Date.now()}`,
+    timeLabel: nowLabel,
+    summary: `Finished ${timer.durationMinutes}m focus block: ${timer.label}`,
+  };
+  return {
+    ...state,
+    focusTimer: null,
+    spokenTimeline: [...state.spokenTimeline, entry],
   };
 }
 
@@ -583,15 +864,26 @@ export function validateMemoryEdit(
 }
 
 export function extractTimeFromText(text: string): string | null {
-  const exactMatch = text.match(/\b(1[0-2]|0?[1-9])(?::([0-5]\d))?\s*(am|pm)\b/i);
+  // Exact 12-hour clock with optional dots (e.g. "11 AM", "11 a.m.", "8:30 p.m.")
+  const exactMatch = text.match(/\b(1[0-2]|0?[1-9])(?::([0-5]\d))?\s*(a\.?m\.?|p\.?m\.?)(?=\b|[.,!?\s]|$)/i);
   if (exactMatch) {
     const hour = exactMatch[1];
     const minute = exactMatch[2] ?? '00';
-    const meridiem = exactMatch[3].toUpperCase();
+    const meridiem = exactMatch[3].toLowerCase().startsWith('a') ? 'AM' : 'PM';
     return `${hour}:${minute} ${meridiem}`;
   }
 
-  const relativeMinutes = text.match(/\bin\s+(\d{1,2})\s*(?:min|mins|minutes)\b/i);
+  // Bare "at HH:MM" without am/pm (e.g. "put dentist tomorrow at 10:30")
+  const bareAtMatch = text.match(/\bat\s+([01]?\d|2[0-3]):([0-5]\d)\b/i);
+  if (bareAtMatch) {
+    const rawHour = Number(bareAtMatch[1]);
+    const minute = bareAtMatch[2];
+    const meridiem = rawHour >= 12 ? 'PM' : 'AM';
+    const hour12 = rawHour % 12 || 12;
+    return `${hour12}:${minute} ${meridiem}`;
+  }
+
+  const relativeMinutes = text.match(/\bin\s+(\d{1,3})\s*(?:min|mins|minutes)\b/i);
   if (relativeMinutes) {
     return `In ${relativeMinutes[1]} min`;
   }
@@ -620,6 +912,13 @@ export function formatCurrentTime(date: Date = new Date()): string {
  * Compact ChatML prompt tuned for small quantized GGUF models (e.g. Qwen2.5-0.5B-Instruct)
  * within n_ctx: 1024 on iPhone 11. Keeps answers grounded, concise, and avoids spurious JSON actions.
  */
+export function isDetailedOrCodeRequest(rawText: string): boolean {
+  const lower = rawText.trim().toLowerCase();
+  return /\b(code|example|snippet|explain in detail|step by step|walk me through|detailed|elaborate|full explanation|write a function|write a program)\b/.test(
+    lower
+  );
+}
+
 export function buildLlmPrompt(transcript: string, state: AgentStore): string {
   const topDeadlines = state.memories
     .filter((m) => !m.completed)
@@ -628,41 +927,73 @@ export function buildLlmPrompt(transcript: string, state: AgentStore): string {
     .join('\n');
 
   const isCasual = isCasualGreetingOrQuestion(transcript);
+  const wantsDetail = isDetailedOrCodeRequest(transcript);
+
+  // Local RAG: retrieve top 1-2 matching notes for grounded offline Q&A
+  const ragNotes = retrieveRelevantNotes(transcript, state.notes ?? [], 2);
+  const ragBlock =
+    ragNotes.length > 0
+      ? `Notes:\n${ragNotes.map((n) => `- ${n.title}: ${n.content.slice(0, 90)}`).join('\n')}`
+      : '';
 
   const systemPrompt = isCasual
     ? [
-        'You are Kora, a sharp, direct offline voice assistant.',
-        'Answer in 1-2 short spoken sentences (max 30 words). Plain text only. NO JSON.',
+        'You are Kora, a concise offline voice assistant.',
+        wantsDetail
+          ? 'Give a clear, compact explanation with only what was asked. Plain text only. NO JSON.'
+          : 'Reply in 1-2 short spoken sentences (max 30 words). Plain text only. NO JSON.',
         `Focus: ${state.tracking.activity} | Nudge: ${state.tracking.nextNudge}`,
         topDeadlines ? `Deadlines:\n${topDeadlines}` : 'Deadlines: none',
-      ].join('\n')
+        ragBlock,
+      ]
+        .filter(Boolean)
+        .join('\n')
     : [
-        'You are Kora, a concise offline voice assistant.',
-        'Reply in 1 short sentence, then ONE JSON object/array. Copy exact times/topics.',
-        'Activity reports (started/studying/finished/for N min) w/o "remind me" -> log_activity, NEVER set_reminder.',
-        '{"action":"log_activity","summary":"Read ch3 notes","activity":"Reading"}',
+        'Kora: concise offline voice assistant. Reply in 1 short sentence, then ONE JSON object/array.',
+        'Activity report w/o "remind me" -> log_activity, NEVER set_reminder.',
+        '{"action":"log_activity","summary":"Read ch3","activity":"Reading"}',
         '{"action":"create_task","title":"OS Quiz","category":"exam","countdown":"Next week","durationMinutes":45}',
         '{"action":"update_task","query":"OS Quiz","countdown":"2d left"}',
-        '{"action":"complete_task","query":"security notes"}',
+        '{"action":"complete_task","query":"security"}',
         '{"action":"delete_task","query":"OS Quiz"}',
-        '{"action":"set_goal","title":"Study 2h daily","targetLabel":"Daily"}',
+        '{"action":"set_goal","title":"Study 2h","targetLabel":"Daily"}',
         '{"action":"update_goal","query":"Study 2h","status":"completed"}',
         '{"action":"set_reminder","time":"7:00 AM","message":"stretch"}',
-        '{"action":"cancel_reminder","query":"11:00 AM"}',
+        '{"action":"cancel_reminder","query":"11 AM"}',
+        '{"action":"add_note","taskQuery":"Security","content":"Kerberos"}',
         '{"action":"query_tasks","scope":"all"}',
         'Else plain text, NO JSON.',
         `Focus: ${state.tracking.activity} | Nudge: ${state.tracking.nextNudge}`,
         topDeadlines ? `Deadlines:\n${topDeadlines}` : 'Deadlines: none',
-      ].join('\n');
+        ragBlock,
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+  // Conversation memory window: include last 2 turns (trimmed) within n_ctx 1024 budget
+  const recentHistory = state.messages
+    .slice(-4)
+    .filter((m) => m.text && m.text.length > 0 && m.id !== 'm-1')
+    .map((m) => {
+      const role = m.speaker === 'user' ? 'user' : 'assistant';
+      const clipped = m.text.length > 100 ? `${m.text.slice(0, 97)}...` : m.text;
+      return `<|im_start|>${role}\n${clipped}<|im_end|>`;
+    });
 
   if (isCasual) {
-    return `<|im_start|>system\n${systemPrompt}<|im_end|>\n<|im_start|>user\n${transcript.trim()}<|im_end|>\n<|im_start|>assistant\n`;
+    return [
+      `<|im_start|>system\n${systemPrompt}<|im_end|>`,
+      ...recentHistory,
+      `<|im_start|>user\n${transcript.trim()}<|im_end|>`,
+      `<|im_start|>assistant\n`,
+    ].join('\n');
   }
 
   return [
     `<|im_start|>system\n${systemPrompt}<|im_end|>`,
     `<|im_start|>user\nI finished reading chapter 3 notes<|im_end|>`,
     `<|im_start|>assistant\nNice work logging that.\n{"action":"log_activity","summary":"Finished reading chapter 3 notes","activity":"Reading"}<|im_end|>`,
+    ...recentHistory.slice(-2),
     `<|im_start|>user\n${transcript.trim()}<|im_end|>`,
     `<|im_start|>assistant\n`,
   ].join('\n');
@@ -789,7 +1120,14 @@ function normalizeAction(candidate: unknown): AgentAction | null {
     };
   }
 
-  if (action === 'set_reminder' && typeof obj.time === 'string' && obj.time.trim()) {
+  if (
+    (action === 'set_reminder' ||
+      action === 'add_schedule' ||
+      action === 'create_schedule' ||
+      action === 'set_schedule') &&
+    typeof obj.time === 'string' &&
+    obj.time.trim()
+  ) {
     return {
       action: 'set_reminder',
       time: obj.time.trim(),
@@ -809,6 +1147,19 @@ function normalizeAction(candidate: unknown): AgentAction | null {
       id: typeof obj.id === 'string' && obj.id.trim() ? obj.id.trim() : undefined,
       query: typeof obj.query === 'string' && obj.query.trim() ? obj.query.trim() : undefined,
       time: typeof obj.time === 'string' && obj.time.trim() ? obj.time.trim() : undefined,
+    };
+  }
+
+  if (action === 'add_note' && typeof obj.content === 'string' && obj.content.trim()) {
+    return {
+      action: 'add_note',
+      taskQuery:
+        typeof obj.taskQuery === 'string' && obj.taskQuery.trim()
+          ? obj.taskQuery.trim()
+          : undefined,
+      title:
+        typeof obj.title === 'string' && obj.title.trim() ? obj.title.trim() : undefined,
+      content: obj.content.trim(),
     };
   }
 
@@ -846,6 +1197,8 @@ function buildFallbackReplyForAction(action: AgentAction): string {
       return `Please confirm if you want me to cancel that reminder.`;
     case 'query_tasks':
       return 'Here is your current list.';
+    case 'add_note':
+      return `Saved note to ${action.taskQuery ?? action.title ?? 'memory'}.`;
   }
 }
 
@@ -929,6 +1282,7 @@ export function parseLlmResponse(
   }
 
   // Guard: coerce hallucinated set_reminder on past/in-progress activity reports to log_activity
+  // AND deterministically synthesize log_activity if the model replied with plain text on a completion report
   if (sourceTranscript && isActivityReportWithoutReminderCue(sourceTranscript)) {
     const cleanSource = sourceTranscript.trim().replace(/^i\s+(just\s+)?/i, '');
     const normalizedSummary =
@@ -939,13 +1293,25 @@ export function parseLlmResponse(
 
     for (let i = 0; i < parsedActions.length; i++) {
       if (parsedActions[i].action === 'set_reminder') {
-        const coerced: AgentAction = {
+        parsedActions[i] = {
           action: 'log_activity',
           summary: normalizedSummary,
           activity: activityTopic || 'Studying',
         };
-        parsedActions[i] = coerced;
       }
+    }
+
+    if (
+      parsedActions.length === 0 &&
+      /\b(already finished|just finished|i finished|finished the|completed the)\b/i.test(
+        sourceTranscript
+      )
+    ) {
+      parsedActions.push({
+        action: 'log_activity',
+        summary: normalizedSummary,
+        activity: activityTopic || 'Review',
+      });
     }
   }
 
@@ -1389,9 +1755,14 @@ export function executeAgentAction(
 
   if (action.action === 'cancel_reminder') {
     const query = action.query ?? action.time ?? '';
+    const scheduled = state.reminders.filter((r) => r.status === 'scheduled');
+    const isGenericRef = /\b(that|this|last|latest|it)\b/i.test(query) && !extractTimeFromText(query);
     const target = action.id
-      ? state.reminders.find((r) => r.id === action.id && r.status === 'scheduled')
-      : findMatchingRemindersInStore(state, query)[0]?.item;
+      ? scheduled.find((r) => r.id === action.id)
+      : isGenericRef
+        ? scheduled[0]
+        : findMatchingRemindersInStore(state, query)[0]?.item ??
+          (scheduled.length === 1 ? scheduled[0] : undefined);
     if (!target) {
       return {
         nextState: state,
@@ -1420,6 +1791,37 @@ export function executeAgentAction(
     };
   }
 
+  if (action.action === 'add_note') {
+    const matchedTask = action.taskQuery
+      ? findMatchingTasksInStore(state, action.taskQuery, true)[0]?.item
+      : undefined;
+    const note: StudyNote = {
+      id: `note-${Date.now()}`,
+      taskId: matchedTask?.id ?? null,
+      title: action.title ?? matchedTask?.title ?? 'Study Note',
+      content: action.content.trim(),
+      createdAt: Date.now(),
+    };
+    const nextMemories = matchedTask
+      ? state.memories.map((m) =>
+          m.id === matchedTask.id
+            ? { ...m, contextNote: `${m.contextNote ? `${m.contextNote} · ` : ''}${note.content}` }
+            : m
+        )
+      : state.memories;
+    return {
+      nextState: {
+        ...state,
+        memories: nextMemories,
+        notes: [note, ...state.notes],
+      },
+      reply: `Added note to ${note.title}.`,
+      didMutateMemory: true,
+      pendingConfirmation: state.pendingConfirmation,
+      scheduledReminder: null,
+    };
+  }
+
   if (action.action === 'query_tasks') {
     return {
       nextState: state,
@@ -1430,17 +1832,29 @@ export function executeAgentAction(
     };
   }
 
-  // set_reminder
+  // set_reminder (dedupe exact duplicate time+message scheduled reminders)
   const now = Date.now();
-  const reminder: ReminderItem = {
+  const resolvedMessage = action.message ?? `Check back in on ${state.tracking.activity}`;
+  const normMsg = normalizeText(resolvedMessage);
+  const existingDuplicate = state.reminders.find(
+    (r) =>
+      r.status === 'scheduled' &&
+      r.timeLabel.toLowerCase() === action.time.toLowerCase() &&
+      normalizeText(r.message) === normMsg
+  );
+  const reminder: ReminderItem = existingDuplicate ?? {
     id: `rem-${now}`,
     timeLabel: action.time,
-    message: action.message ?? `Check back in on ${state.tracking.activity}`,
+    message: resolvedMessage,
     status: 'scheduled',
     notificationId: null,
+    repeatRule: action.repeatRule ?? 'none',
     createdAt: now,
     firedAt: null,
   };
+  const nextReminders = existingDuplicate
+    ? state.reminders
+    : [reminder, ...state.reminders];
   const newLog: SpokenLogEntry = {
     id: `log-${now}`,
     timeLabel: nowLabel,
@@ -1455,16 +1869,20 @@ export function executeAgentAction(
         ...state.tracking,
         nextNudge: action.time,
       },
-      reminders: [reminder, ...state.reminders],
+      reminders: nextReminders,
       dayBlocks: state.dayBlocks.map((block) =>
         block.status === 'next' ? { ...block, timeLabel: action.time } : block
       ),
-      spokenTimeline: [...state.spokenTimeline, newLog],
+      spokenTimeline: existingDuplicate
+        ? state.spokenTimeline
+        : [...state.spokenTimeline, newLog],
     },
-    reply: `Reminder set for ${action.time}.`,
-    didMutateMemory: true,
+    reply: existingDuplicate
+      ? `You already have that reminder at ${action.time}.`
+      : `Reminder set for ${action.time}.`,
+    didMutateMemory: !existingDuplicate,
     pendingConfirmation: state.pendingConfirmation,
-    scheduledReminder: reminder,
+    scheduledReminder: existingDuplicate ? null : reminder,
   };
 }
 
@@ -1566,6 +1984,219 @@ export function processUserMessage(
     }
   }
 
+  // 0a. Active Recall Quiz Mode answer routing
+  if (state.activeQuiz) {
+    if (/\b(stop quiz|end quiz|cancel quiz|quit quiz)\b/i.test(lower)) {
+      const userMsg: TranscriptMessage = {
+        id: `m-u-${Date.now()}-${state.messages.length}`,
+        speaker: 'user',
+        text,
+        timestamp: nowLabel,
+      };
+      const reply = 'Quiz ended. Say "quiz me" anytime to jump back in.';
+      const agentMsg: TranscriptMessage = {
+        id: `m-a-${Date.now()}-${state.messages.length + 1}`,
+        speaker: 'agent',
+        text: reply,
+        timestamp: nowLabel,
+      };
+      return {
+        agentReply: reply,
+        action: null,
+        didMutateMemory: false,
+        nextState: {
+          ...state,
+          activeQuiz: null,
+          voiceState: 'speaking',
+          messages: [...state.messages, userMsg, agentMsg],
+        },
+      };
+    }
+    const quizRes = evaluateQuizAnswer(state, text, nowLabel);
+    const userMsg: TranscriptMessage = {
+      id: `m-u-${Date.now()}-${state.messages.length}`,
+      speaker: 'user',
+      text,
+      timestamp: nowLabel,
+    };
+    const agentMsg: TranscriptMessage = {
+      id: `m-a-${Date.now()}-${state.messages.length + 1}`,
+      speaker: 'agent',
+      text: quizRes.reply,
+      timestamp: nowLabel,
+    };
+    return {
+      agentReply: quizRes.reply,
+      action: null,
+      didMutateMemory: Boolean(quizRes.scheduledReminder),
+      scheduledReminder: quizRes.scheduledReminder,
+      nextState: {
+        ...quizRes.nextState,
+        voiceState: 'speaking',
+        messages: [...quizRes.nextState.messages, userMsg, agentMsg],
+      },
+    };
+  }
+
+  // 0a2. Spoken Daily Briefing (instant, deterministic, zero LLM latency)
+  if (/\b(morning briefing|daily briefing|give me my briefing|brief me)\b/i.test(lower)) {
+    const briefing = buildDailyBriefing(state);
+    const userMsg: TranscriptMessage = {
+      id: `m-u-${Date.now()}-${state.messages.length}`,
+      speaker: 'user',
+      text,
+      timestamp: nowLabel,
+    };
+    const agentMsg: TranscriptMessage = {
+      id: `m-a-${Date.now()}-${state.messages.length + 1}`,
+      speaker: 'agent',
+      text: briefing,
+      timestamp: nowLabel,
+    };
+    return {
+      agentReply: briefing,
+      action: { action: 'query_tasks', scope: 'all' },
+      didMutateMemory: false,
+      nextState: {
+        ...state,
+        voiceState: 'speaking',
+        messages: [...state.messages, userMsg, agentMsg],
+      },
+    };
+  }
+
+  // 0a3. Active Recall Quiz Mode start ("quiz me on Computer Security")
+  if (/\bquiz me\b/i.test(lower)) {
+    const topic =
+      text.match(/quiz me\s+(?:on|about)\s+(.+)/i)?.[1]?.trim() ||
+      state.memories[0]?.title ||
+      'Computer Security';
+    const started = startQuizSession(state, topic);
+    const userMsg: TranscriptMessage = {
+      id: `m-u-${Date.now()}-${state.messages.length}`,
+      speaker: 'user',
+      text,
+      timestamp: nowLabel,
+    };
+    const agentMsg: TranscriptMessage = {
+      id: `m-a-${Date.now()}-${state.messages.length + 1}`,
+      speaker: 'agent',
+      text: started.reply,
+      timestamp: nowLabel,
+    };
+    return {
+      agentReply: started.reply,
+      action: null,
+      didMutateMemory: false,
+      nextState: {
+        ...started.nextState,
+        voiceState: 'speaking',
+        messages: [...started.nextState.messages, userMsg, agentMsg],
+      },
+    };
+  }
+
+  // 0a4. Smart Snooze ("snooze 15 min")
+  if (/\bsnooze\b/i.test(lower)) {
+    const mins = Number(lower.match(/\b(\d{1,3})\s*(?:m|min|mins|minutes)\b/)?.[1] ?? 15);
+    const snoozeRes = executeAgentAction(
+      state,
+      { action: 'set_reminder', time: `In ${mins} min`, message: `Snoozed check-in` },
+      nowLabel
+    );
+    const userMsg: TranscriptMessage = {
+      id: `m-u-${Date.now()}-${state.messages.length}`,
+      speaker: 'user',
+      text,
+      timestamp: nowLabel,
+    };
+    const agentMsg: TranscriptMessage = {
+      id: `m-a-${Date.now()}-${state.messages.length + 1}`,
+      speaker: 'agent',
+      text: `Snoozed for ${mins} minutes.`,
+      timestamp: nowLabel,
+    };
+    return {
+      agentReply: `Snoozed for ${mins} minutes.`,
+      action: { action: 'set_reminder', time: `In ${mins} min`, message: 'Snoozed check-in' },
+      didMutateMemory: true,
+      scheduledReminder: snoozeRes.scheduledReminder,
+      nextState: {
+        ...snoozeRes.nextState,
+        voiceState: 'speaking',
+        messages: [...snoozeRes.nextState.messages, userMsg, agentMsg],
+      },
+    };
+  }
+
+  // 0a5. Direct Voice Focus Timer ("start a 45 minute timer", "start a 25m focus timer")
+  const timerMatch = lower.match(
+    /\bstart\s+(?:a\s+)?(?:(\d{1,3})\s*(?:m|min|mins|minute|minutes)\s+)?(?:focus\s+)?timer(?:\s+for\s+(\d{1,3})\s*(?:m|min|mins|minute|minutes))?\b/i
+  );
+  if (timerMatch) {
+    const mins = Number(timerMatch[1] ?? timerMatch[2] ?? 25);
+    const label =
+      text
+        .replace(/^.*?\btimer\b/i, '')
+        .replace(/^\s*(?:for\s+\d{1,3}\s*(?:m|min|mins|minute|minutes))?\s*(?:for|on)?\s*/i, '')
+        .trim() || state.tracking.activity || 'Focus Block';
+    const started = startFocusTimer(state, label, mins);
+    const userMsg: TranscriptMessage = {
+      id: `m-u-${Date.now()}-${state.messages.length}`,
+      speaker: 'user',
+      text,
+      timestamp: nowLabel,
+    };
+    const agentMsg: TranscriptMessage = {
+      id: `m-a-${Date.now()}-${state.messages.length + 1}`,
+      speaker: 'agent',
+      text: started.reply,
+      timestamp: nowLabel,
+    };
+    return {
+      agentReply: started.reply,
+      action: null,
+      didMutateMemory: false,
+      nextState: {
+        ...started.nextState,
+        voiceState: 'speaking',
+        messages: [...started.nextState.messages, userMsg, agentMsg],
+      },
+    };
+  }
+
+  // 0a6. Attach note to a task/exam ("add note to security midterm: focus on Kerberos")
+  const noteMatch = text.match(/^(?:add\s+)?note\s+to\s+([^:]+):\s*(.+)$/i);
+  if (noteMatch) {
+    const noteRes = executeAgentAction(
+      state,
+      { action: 'add_note', taskQuery: noteMatch[1].trim(), content: noteMatch[2].trim() },
+      nowLabel
+    );
+    const userMsg: TranscriptMessage = {
+      id: `m-u-${Date.now()}-${state.messages.length}`,
+      speaker: 'user',
+      text,
+      timestamp: nowLabel,
+    };
+    const agentMsg: TranscriptMessage = {
+      id: `m-a-${Date.now()}-${state.messages.length + 1}`,
+      speaker: 'agent',
+      text: noteRes.reply,
+      timestamp: nowLabel,
+    };
+    return {
+      agentReply: noteRes.reply,
+      action: { action: 'add_note', taskQuery: noteMatch[1].trim(), content: noteMatch[2].trim() },
+      didMutateMemory: true,
+      nextState: {
+        ...noteRes.nextState,
+        voiceState: 'speaking',
+        messages: [...noteRes.nextState.messages, userMsg, agentMsg],
+      },
+    };
+  }
+
   const userMsg: TranscriptMessage = {
     id: `m-u-${Date.now()}-${state.messages.length}`,
     speaker: 'user',
@@ -1587,8 +2218,8 @@ export function processUserMessage(
 
   const extractedTime = extractTimeFromText(text);
 
-  // 0b. Delete task / cancel reminder (ALWAYS requires confirmation!)
-  if (/\b(delete|remove|cancel)\b/.test(lower) && /\b(reminder|nudge)\b/.test(lower)) {
+  // 0b. Delete task / cancel reminder or schedule (ALWAYS requires confirmation!)
+  if (/\b(delete|remove|cancel)\b/.test(lower) && /\b(reminder|nudge|schedule)\b/.test(lower)) {
     const cancelRes = executeAgentAction(
       state,
       { action: 'cancel_reminder', query: extractedTime ?? text, time: extractedTime ?? undefined },
@@ -1651,7 +2282,7 @@ export function processUserMessage(
   }
   // 0e. Query tasks / goals / reminders (read-only)
   else if (
-    /\b(what are my tasks|list my tasks|show my tasks|my goals|my reminders|what do i have due|what tasks)\b/i.test(
+    /\b(what are my tasks|list my tasks|show my tasks|my goals|my reminders|what do i have due|what tasks|on my plate|what's on my plate|whats on my plate|due today|today's plan)\b/i.test(
       lower
     )
   ) {
@@ -1774,41 +2405,84 @@ export function processUserMessage(
     didMutateMemory = true;
     agentReply = `Nice work wrapping up. Starting your 45-minute ${focusTitle} block now—want to open with asymmetric crypto or access control?`;
   }
-  // 3. Explicit reminder / reschedule
-  else if (extractedTime && /\b(push|remind|move|later|delay|nudge|schedule|set)\b/.test(lower)) {
-    const reminderMsg = text
-      .replace(/^(please\s+)?(remind me to|remind me|set a reminder to|schedule)\s+/i, '')
-      .replace(/\s+at\s+\d{1,2}(:\d{2})?\s*(am|pm)\b.*$/i, '')
-      .trim();
-    const res = executeAgentAction(
-      {
-        ...state,
-        tracking: nextTracking,
-        memories: nextMemories,
-        goals: nextGoals,
-        reminders: nextReminders,
-        spokenTimeline: nextSpokenTimeline,
-        dayBlocks: nextDayBlocks,
-      },
-      {
+  // 3. Explicit reminder / schedule / reschedule (including "put dentist tomorrow at 10:30" & "move dinner reminder to 9 PM")
+  else if (
+    extractedTime &&
+    /\b(push|remind|move|later|delay|nudge|schedule|set|add|put)\b/.test(lower)
+  ) {
+    const isMoveExisting =
+      /\b(move|reschedule|shift|push)\b/.test(lower) && /\breminder\b/.test(lower);
+    const moveMatch = isMoveExisting
+      ? findMatchingRemindersInStore(
+          state,
+          text
+            .replace(/^(please\s+)?(move|reschedule|shift|push)\s+(the\s+|my\s+)?/i, '')
+            .replace(/\s+(reminder\s+)?(to|for|at)\s+.*$/i, '')
+            .trim()
+        )[0]?.item
+      : undefined;
+
+    if (moveMatch) {
+      nextTracking = { ...nextTracking, nextNudge: extractedTime };
+      nextReminders = nextReminders.map((r) =>
+        r.id === moveMatch.id ? { ...r, timeLabel: extractedTime } : r
+      );
+      scheduledReminder = { ...moveMatch, timeLabel: extractedTime };
+      action = {
         action: 'set_reminder',
         time: extractedTime,
-        message: reminderMsg.length > 2 ? reminderMsg : `Check back in on ${nextTracking.activity}`,
-      },
-      nowLabel
-    );
-    nextTracking = res.nextState.tracking;
-    nextReminders = res.nextState.reminders;
-    nextSpokenTimeline = res.nextState.spokenTimeline;
-    nextDayBlocks = res.nextState.dayBlocks;
-    scheduledReminder = res.scheduledReminder;
-    action = {
-      action: 'set_reminder',
-      time: extractedTime,
-      message: reminderMsg.length > 2 ? reminderMsg : `Check back in on ${nextTracking.activity}`,
-    };
-    didMutateMemory = true;
-    agentReply = `Moved it. Stay focused on ${nextTracking.activity.toLowerCase()}—I'll check back in at ${extractedTime}.`;
+        message: moveMatch.message,
+      };
+      didMutateMemory = true;
+      agentReply = `Moved "${moveMatch.message}" to ${extractedTime}.`;
+    } else {
+      const reminderMsg = text
+        .replace(
+          /^(please\s+)?(add a reminder|add a schedule|remind me to|remind me|set a reminder to|set a reminder|schedule|put)\s*/i,
+          ''
+        )
+        .replace(/\b(tomorrow|today)\b/gi, '')
+        .replace(/\b(at|for)\s+\d{1,2}(:\d{2})?\s*(a\.?m\.?|p\.?m\.?)?.*$/i, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      const res = executeAgentAction(
+        {
+          ...state,
+          tracking: nextTracking,
+          memories: nextMemories,
+          goals: nextGoals,
+          reminders: nextReminders,
+          spokenTimeline: nextSpokenTimeline,
+          dayBlocks: nextDayBlocks,
+        },
+        {
+          action: 'set_reminder',
+          time: extractedTime,
+          message:
+            reminderMsg.length > 2
+              ? reminderMsg
+              : `Check back in on ${nextTracking.activity}`,
+        },
+        nowLabel
+      );
+      nextTracking = res.nextState.tracking;
+      nextReminders = res.nextState.reminders;
+      nextSpokenTimeline = res.nextState.spokenTimeline;
+      nextDayBlocks = res.nextState.dayBlocks;
+      scheduledReminder = res.scheduledReminder;
+      action = {
+        action: 'set_reminder',
+        time: extractedTime,
+        message:
+          reminderMsg.length > 2
+            ? reminderMsg
+            : `Check back in on ${nextTracking.activity}`,
+      };
+      didMutateMemory = res.didMutateMemory;
+      agentReply = res.didMutateMemory
+        ? `Reminder scheduled for ${extractedTime}.`
+        : res.reply;
+    }
   }
   // 4. Explicit log activity command (e.g. "log finished chapter 3")
   else if (/^(log|record|track)\s+(.+)/i.test(text)) {
@@ -2086,12 +2760,26 @@ export function getRamPressure(
   return { percent, level: 'optimal', label: 'Optimal' };
 }
 
-export function getRelativeNudgeHint(nextNudge: string): string | null {
+export function getRelativeNudgeHint(
+  nextNudge: string,
+  now: Date = new Date()
+): string | null {
   if (/^in\s+\d+/i.test(nextNudge)) return null;
-  if (nextNudge === '8:30 PM') return 'in 48m';
-  if (nextNudge === '9:15 PM') return 'in 1h 33m';
-  if (nextNudge === '8:45 PM') return 'in 1h 3m';
-  return null;
+  const parsed = parseTimeLabelToHourMinute(nextNudge);
+  if (!parsed) return null;
+
+  const target = new Date(now.getTime());
+  target.setHours(parsed.hour, parsed.minute, 0, 0);
+  if (target.getTime() <= now.getTime()) {
+    target.setDate(target.getDate() + 1);
+  }
+
+  const diffMin = Math.round((target.getTime() - now.getTime()) / 60000);
+  if (diffMin <= 0) return 'now';
+  if (diffMin < 60) return `in ${diffMin}m`;
+  const hours = Math.floor(diffMin / 60);
+  const mins = diffMin % 60;
+  return mins > 0 ? `in ${hours}h ${mins}m` : `in ${hours}h`;
 }
 
 export function formatTime24To12(time24: string): string | null {

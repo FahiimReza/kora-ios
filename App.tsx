@@ -10,26 +10,35 @@ import {
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { AudioWaveform, Brain, Cpu } from 'lucide-react-native';
+import * as Notifications from 'expo-notifications';
 import {
   KOKORO_VOICE_PRESETS,
   LOCAL_MODELS,
+  MAX_UNDO_SNAPSHOTS,
   VOICE_PROFILES,
   appendConversationTurn,
-  applyAgentAction,
+  applyUndoSnapshot,
+  buildDailyBriefing,
   buildLlmPrompt,
+  cancelFocusTimer,
   cleanupNoiseFromTimeline,
+  completeFocusTimer,
   completeTaskInStore,
   createInitialState,
+  createUndoSnapshot,
   deleteTimelineEntry,
   detectConfirmationIntent,
   executeAgentAction,
+  extendFocusTimer,
   focusMemoryItem,
   forgetMemoryItem,
   generateProactiveNudge,
   isCasualGreetingOrQuestion,
+  isDetailedOrCodeRequest,
   parseLlmResponse,
   processUserMessage,
   resolvePendingConfirmation,
+  startFocusTimer,
   startNewMemoryPrompt,
   updateMemoryItem,
   type AgentAction,
@@ -39,6 +48,7 @@ import {
   type LlmRuntimeStatus,
   type LocalModelOption,
   type NavTab,
+  type UndoSnapshot,
   type VoiceProfile,
 } from './src/engine/agentEngine';
 import { LiveAgentScreen } from './src/screens/LiveAgentScreen';
@@ -49,14 +59,26 @@ import {
   initDatabase,
   loadStoreFromDb,
   syncStoreToDb,
+  updateReminderNotificationId,
 } from './src/services/database';
 import { llmService } from './src/services/llmService';
 import { importGgufFromFiles, listLocalGgufModels } from './src/services/modelStorageService';
 import {
+  ACTION_MARK_DONE,
+  ACTION_SNOOZE_15,
   cancelScheduledNotification,
+  registerNotificationCategories,
   scheduleReminderNotification,
+  scheduleSnoozeNotification,
   syncDailyCheckInNotifications,
 } from './src/services/notificationService';
+import {
+  exportBackupToFiles,
+  importBackupFromFiles,
+  mergeBackupIntoStore,
+} from './src/services/backupService';
+import { getPowerRecommendation } from './src/services/powerGuardService';
+import { syncWidgetSnapshot } from './src/services/widgetSyncService';
 import { COOLDOWN_AFTER_TTS_MS, voiceService } from './src/services/voiceService';
 import { COLORS } from './src/theme/colors';
 
@@ -84,8 +106,11 @@ export default function App() {
   const [llmStatus, setLlmStatus] = useState<LlmRuntimeStatus>('unloaded');
   const [llmError, setLlmError] = useState<string | null>(null);
   const [previewingVoiceId, setPreviewingVoiceId] = useState<string | null>(null);
+  const [undoLabel, setUndoLabel] = useState<string | null>(null);
+  const [timerRemainingSec, setTimerRemainingSec] = useState<number | null>(null);
 
   const storeRef = useRef(store);
+  const undoStackRef = useRef<UndoSnapshot[]>([]);
   const shouldContinueLoopRef = useRef(false);
   const isProcessingTurnRef = useRef(false);
   const reinitInFlightRef = useRef(false);
@@ -124,6 +149,7 @@ export default function App() {
     let mounted = true;
     (async () => {
       await initDatabase();
+      await registerNotificationCategories();
       const loaded = await loadStoreFromDb();
       if (!mounted) return;
       setStore(loaded);
@@ -157,11 +183,56 @@ export default function App() {
     };
   }, [initializeLocalModel]);
 
-  // 2. Persist state changes to SQLite
+  // 2. Persist state changes to SQLite & sync widget snapshot
   useEffect(() => {
     if (!dbReady) return;
     syncStoreToDb(store);
+    syncWidgetSnapshot(store);
   }, [dbReady, store]);
+
+  // 2b. Handle iOS lock-screen notification actions (Snooze 15m / Mark Done)
+  useEffect(() => {
+    const sub = Notifications.addNotificationResponseReceivedListener((response) => {
+      const actionId = response.actionIdentifier;
+      const data = response.notification.request.content.data as
+        | { reminderId?: string }
+        | undefined;
+      if (actionId === ACTION_SNOOZE_15) {
+        const body = response.notification.request.content.body || 'Reminder';
+        scheduleSnoozeNotification(body, data?.reminderId, 15).catch(() => {});
+      } else if (actionId === ACTION_MARK_DONE && data?.reminderId) {
+        setStore((prev) => ({
+          ...prev,
+          reminders: prev.reminders.map((r) =>
+            r.id === data.reminderId ? { ...r, status: 'fired', firedAt: Date.now() } : r
+          ),
+        }));
+      }
+    });
+    return () => sub.remove();
+  }, []);
+
+  // 2c. Live Focus Timer / Pomodoro countdown + auto log_activity on completion
+  useEffect(() => {
+    const timer = store.focusTimer;
+    if (!timer || !timer.active) {
+      setTimerRemainingSec(null);
+      return;
+    }
+    const tick = () => {
+      const rem = Math.max(0, Math.round((timer.endsAt - Date.now()) / 1000));
+      setTimerRemainingSec(rem);
+      if (rem === 0) {
+        scheduleReminderNotification('In 1 min', `Focus block complete: ${timer.label}`).catch(
+          () => {}
+        );
+        setStore((prev) => completeFocusTimer(prev));
+      }
+    };
+    tick();
+    const id = setInterval(tick, 1000);
+    return () => clearInterval(id);
+  }, [store.focusTimer]);
 
   // 3. Sync daily check-in notifications
   useEffect(() => {
@@ -285,7 +356,29 @@ export default function App() {
       let nextStateSnapshot: AgentStore;
       let wasAborted = false;
 
+      const pushUndoSnapshot = (label: string) => {
+        const snap = createUndoSnapshot(storeRef.current, label);
+        undoStackRef.current = [...undoStackRef.current.slice(-(MAX_UNDO_SNAPSHOTS - 1)), snap];
+        setUndoLabel(label);
+      };
+
       try {
+        // Spoken "undo that" reverses the most recent mutation instantly
+        if (/^(undo|undo that|undo last action|revert that)\b/i.test(text)) {
+          const snap = undoStackRef.current.pop();
+          if (snap) {
+            setUndoLabel(
+              undoStackRef.current[undoStackRef.current.length - 1]?.label ?? null
+            );
+            const restored = applyUndoSnapshot(storeRef.current, snap);
+            const reply = `Undid: ${snap.label}.`;
+            const nextSnap = appendConversationTurn(restored, text, reply);
+            setStore(nextSnap);
+            await speakAndMaybeRelisten(reply, nextSnap.settings);
+            return;
+          }
+        }
+
         // Handle pending destructive confirmation replies first (without polluting timeline)
         if (storeRef.current.pendingConfirmation) {
           const decision = detectConfirmationIntent(text);
@@ -310,7 +403,8 @@ export default function App() {
 
         if (llmService.isLoaded()) {
           const prompt = buildLlmPrompt(text, storeRef.current);
-          const result = await llmService.generateResponse(prompt);
+          const maxTokens = isDetailedOrCodeRequest(text) ? 160 : 64;
+          const result = await llmService.generateResponse(prompt, maxTokens);
           if (result.aborted) {
             wasAborted = true;
             return;
@@ -333,14 +427,39 @@ export default function App() {
             const exec = executeAgentAction(nextStateSnapshot, act);
             nextStateSnapshot = exec.nextState;
             if (exec.scheduledReminder) {
+              const reminderRef = exec.scheduledReminder;
+              if (reminderRef.notificationId) {
+                cancelScheduledNotification(reminderRef.notificationId).catch(() => {});
+              }
               scheduleReminderNotification(
-                exec.scheduledReminder.timeLabel,
-                exec.scheduledReminder.message,
-                exec.scheduledReminder.id
-              ).catch(() => {});
+                reminderRef.timeLabel,
+                reminderRef.message,
+                reminderRef.id,
+                reminderRef.repeatRule ?? 'none'
+              )
+                .then((notificationId) => {
+                  if (!notificationId) return;
+                  updateReminderNotificationId(reminderRef.id, notificationId).catch(() => {});
+                  setStore((prev) => ({
+                    ...prev,
+                    reminders: prev.reminders.map((r) =>
+                      r.id === reminderRef.id ? { ...r, notificationId } : r
+                    ),
+                  }));
+                })
+                .catch(() => {});
             }
-            if (exec.pendingConfirmation && !parsed.reply) {
+            if (exec.pendingConfirmation) {
+              // Always override reply so Kora never claims a pending delete/cancel already happened
               agentReply = exec.reply;
+              nextStateSnapshot = {
+                ...nextStateSnapshot,
+                messages: nextStateSnapshot.messages.map((msg, idx, arr) =>
+                  idx === arr.length - 1 && msg.speaker === 'agent'
+                    ? { ...msg, text: exec.reply }
+                    : msg
+                ),
+              };
             }
           }
         } else {
@@ -348,12 +467,33 @@ export default function App() {
           agentReply = result.agentReply;
           parsedAction = result.didMutateMemory ? result.action : null;
           nextStateSnapshot = result.nextState;
+          if (result.didMutateMemory) {
+            pushUndoSnapshot(
+              result.action?.action ? `Last ${result.action.action.replace(/_/g, ' ')}` : 'Last change'
+            );
+          }
           if (result.scheduledReminder) {
+            const reminderRef = result.scheduledReminder;
+            if (reminderRef.notificationId) {
+              cancelScheduledNotification(reminderRef.notificationId).catch(() => {});
+            }
             scheduleReminderNotification(
-              result.scheduledReminder.timeLabel,
-              result.scheduledReminder.message,
-              result.scheduledReminder.id
-            ).catch(() => {});
+              reminderRef.timeLabel,
+              reminderRef.message,
+              reminderRef.id,
+              reminderRef.repeatRule ?? 'none'
+            )
+              .then((notificationId) => {
+                if (!notificationId) return;
+                updateReminderNotificationId(reminderRef.id, notificationId).catch(() => {});
+                setStore((prev) => ({
+                  ...prev,
+                  reminders: prev.reminders.map((r) =>
+                    r.id === reminderRef.id ? { ...r, notificationId } : r
+                  ),
+                }));
+              })
+              .catch(() => {});
           }
         }
 
@@ -500,15 +640,112 @@ export default function App() {
   const handleFocusMemoryItem = useCallback(
     (itemId: string) => {
       const { nextState, agentReply } = focusMemoryItem(storeRef.current, itemId);
-      setStore(nextState);
+      const item = storeRef.current.memories.find((m) => m.id === itemId);
+      const withTimer = item
+        ? startFocusTimer(nextState, item.title, item.durationMinutes).nextState
+        : nextState;
+      setStore(withTimer);
       setActiveTab('agent');
       if (agentReply) {
         shouldContinueLoopRef.current = true;
-        speakAndMaybeRelisten(agentReply, nextState.settings);
+        speakAndMaybeRelisten(agentReply, withTimer.settings);
       }
     },
     [speakAndMaybeRelisten]
   );
+
+  const handleUndoLast = useCallback(() => {
+    const snap = undoStackRef.current.pop();
+    if (!snap) return;
+    setUndoLabel(undoStackRef.current[undoStackRef.current.length - 1]?.label ?? null);
+    setStore((prev) => applyUndoSnapshot(prev, snap));
+  }, []);
+
+  const handlePlayBriefing = useCallback(() => {
+    const briefing = buildDailyBriefing(storeRef.current);
+    setActiveTab('agent');
+    setStore((prev) => appendConversationTurn(prev, 'Morning briefing', briefing));
+    shouldContinueLoopRef.current = true;
+    speakAndMaybeRelisten(briefing, storeRef.current.settings);
+  }, [speakAndMaybeRelisten]);
+
+  const handleToggleLowPower = useCallback((enabled: boolean) => {
+    const rec = getPowerRecommendation(enabled);
+    setStore((prev) => ({
+      ...prev,
+      lowPowerMode: enabled,
+      settings: {
+        ...prev.settings,
+        gpuLayers: rec.recommendedGpuLayers,
+      },
+    }));
+  }, []);
+
+  const handleExportBackup = useCallback(async (format: 'json' | 'md') => {
+    await exportBackupToFiles(storeRef.current, format);
+  }, []);
+
+  const handleImportBackup = useCallback(async (): Promise<{ ok: boolean; message: string }> => {
+    const res = await importBackupFromFiles();
+    if (res.cancelled) return { ok: true, message: '' };
+    if (!res.ok || !res.data) {
+      return { ok: false, message: res.error ?? 'Failed to restore backup.' };
+    }
+    setStore((prev) => mergeBackupIntoStore(prev, res.data!));
+    return {
+      ok: true,
+      message: `Restored ${res.data.tasks.length} tasks, ${res.data.goals.length} goals, ${res.data.notes.length} notes.`,
+    };
+  }, []);
+
+  const handleAddNote = useCallback((title: string, content: string) => {
+    setStore((prev) => ({
+      ...prev,
+      notes: [
+        { id: `note-${Date.now()}`, title, content, createdAt: Date.now() },
+        ...prev.notes,
+      ],
+    }));
+  }, []);
+
+  const handleDeleteNote = useCallback((noteId: string) => {
+    setStore((prev) => ({
+      ...prev,
+      notes: prev.notes.filter((n) => n.id !== noteId),
+    }));
+  }, []);
+
+  const handleSnoozeReminder = useCallback((reminderId: string) => {
+    const target = storeRef.current.reminders.find((r) => r.id === reminderId);
+    if (!target) return;
+    if (target.notificationId) {
+      cancelScheduledNotification(target.notificationId).catch(() => {});
+    }
+    scheduleSnoozeNotification(target.message, reminderId, 15)
+      .then((notificationId) => {
+        setStore((prev) => ({
+          ...prev,
+          reminders: prev.reminders.map((r) =>
+            r.id === reminderId
+              ? { ...r, timeLabel: 'In 15 min', notificationId: notificationId ?? r.notificationId }
+              : r
+          ),
+        }));
+      })
+      .catch(() => {});
+  }, []);
+
+  const handleExtendTimer = useCallback(() => {
+    setStore((prev) => extendFocusTimer(prev, 5));
+  }, []);
+
+  const handleCompleteTimerEarly = useCallback(() => {
+    setStore((prev) => completeFocusTimer(prev));
+  }, []);
+
+  const handleCancelTimer = useCallback(() => {
+    setStore((prev) => cancelFocusTimer(prev));
+  }, []);
 
   const handleUpdateMemoryItem = useCallback(
     (itemId: string, patch: { title: string; countdownLabel: string }) => {
@@ -713,6 +950,12 @@ export default function App() {
               onEndOrResumeSession={handleEndOrResumeSession}
               onSendQuickReply={handleUserTurn}
               onConfirmPending={handleConfirmPending}
+              undoLabel={undoLabel}
+              onUndoLast={handleUndoLast}
+              timerRemainingSec={timerRemainingSec}
+              onExtendTimer={handleExtendTimer}
+              onCompleteTimer={handleCompleteTimerEarly}
+              onCancelTimer={handleCancelTimer}
               onOrbTap={handleOrbTap}
               onOpenMemory={() => setActiveTab('memory')}
               onOpenEngine={() => setActiveTab('engine')}
@@ -728,11 +971,15 @@ export default function App() {
               onCompleteItem={handleCompleteMemoryItem}
               onToggleGoal={handleToggleGoal}
               onCancelReminder={handleCancelReminder}
+              onSnoozeReminder={handleSnoozeReminder}
+              onAddNote={handleAddNote}
+              onDeleteNote={handleDeleteNote}
               onConfirmPending={handleConfirmPending}
               onDeleteTimelineEntry={handleDeleteTimelineEntry}
               onClearNoiseTimeline={handleClearNoiseTimeline}
               onTellSomethingNew={handleTellSomethingNew}
               onReturnToAgent={() => setActiveTab('agent')}
+              onPlayBriefing={handlePlayBriefing}
             />
           )}
 
@@ -756,6 +1003,10 @@ export default function App() {
               onPreviewVoice={handlePreviewVoice}
               onStopVoicePreview={handleStopVoicePreview}
               previewingVoiceId={previewingVoiceId}
+              lowPowerMode={store.lowPowerMode}
+              onToggleLowPower={handleToggleLowPower}
+              onExportBackup={handleExportBackup}
+              onImportBackup={handleImportBackup}
             />
           )}
         </View>

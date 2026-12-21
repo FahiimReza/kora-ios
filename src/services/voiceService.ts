@@ -19,6 +19,14 @@ export interface VoiceListenerCallbacks {
   onSettling?: (text: string) => void;
 }
 
+export interface KokoroTtsAdapter {
+  speak: (
+    text: string,
+    options: { voiceId: string; rate: number; onDone: () => void; onError: () => void }
+  ) => Promise<void>;
+  stop: () => Promise<void>;
+}
+
 export const SETTLE_DEBOUNCE_MS = 700;
 export const COOLDOWN_AFTER_TTS_MS = 350;
 const SILENCE_FALLBACK_MS = 1350;
@@ -37,6 +45,7 @@ class VoiceService {
   private finalizedTurnId: number | null = null;
   private kokoroReady = false;
   private kokoroStatusReason = 'Kokoro weights not imported. Using iOS offline voices.';
+  private kokoroAdapter: KokoroTtsAdapter | null = null;
   private speakTurnId = 0;
 
   constructor() {
@@ -220,11 +229,16 @@ class VoiceService {
     };
   }
 
+  registerKokoroAdapter(adapter: KokoroTtsAdapter | null): void {
+    this.kokoroAdapter = adapter;
+  }
+
   getKokoroStatus(): { ready: boolean; reason: string; activeEngine: TtsEngineKind } {
+    const active = this.kokoroReady && this.kokoroAdapter !== null;
     return {
-      ready: this.kokoroReady,
+      ready: active,
       reason: this.kokoroStatusReason,
-      activeEngine: this.kokoroReady ? 'kokoro' : 'ios_speech',
+      activeEngine: active ? 'kokoro' : 'ios_speech',
     };
   }
 
@@ -404,17 +418,37 @@ class VoiceService {
 
     this.isSpeaking = true;
 
-    // Architecture seam for local Kokoro neural TTS runtime.
-    // Once a native ONNX/CoreML Kokoro module + weights in documentDirectory/kokoro/
-    // are installed, synthesis runs here and streams PCM to iOS audio output.
-    const useKokoro = this.kokoroReady && options.voice?.engine === 'kokoro';
+    // Use registered native Kokoro ONNX/CoreML adapter when weights are present;
+    // otherwise cleanly fall back to offline iOS speech.
+    const useKokoro =
+      this.kokoroReady &&
+      this.kokoroAdapter !== null &&
+      options.voice?.engine === 'kokoro';
 
-    // Cleanly fall back to offline iOS speech when Kokoro native runtime isn't bundled yet
     const finish = () => {
       if (turnId !== this.speakTurnId) return;
       this.isSpeaking = false;
       options.onDone?.();
     };
+
+    if (useKokoro && this.kokoroAdapter) {
+      try {
+        await this.kokoroAdapter.speak(text, {
+          voiceId: options.voice?.kokoroVoiceId ?? 'af_heart',
+          rate: options.rate ?? 1.0,
+          onDone: finish,
+          onError: () => {
+            if (turnId !== this.speakTurnId) return;
+            this.isSpeaking = false;
+            options.onError?.();
+            options.onDone?.();
+          },
+        });
+        return 'kokoro';
+      } catch (err) {
+        console.warn('[Kokoro] Falling back to iOS speech:', err);
+      }
+    }
 
     try {
       await Speech.stop();

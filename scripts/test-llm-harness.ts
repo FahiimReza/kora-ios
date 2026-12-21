@@ -17,7 +17,7 @@ const CANDIDATE_BASE_URLS = [
 interface TestCase {
   input: string;
   description: string;
-  expectAction: AgentAction['action'] | AgentAction['action'][] | null;
+  expectAction: AgentAction['action'] | Array<AgentAction['action'] | null> | null;
   expectNoiseFiltered?: boolean;
   expectConcise?: boolean;
 }
@@ -69,6 +69,32 @@ const TEST_CASES: TestCase[] = [
     input: 'delete the Algorithms Problem Set 4 task',
     description: 'Destructive delete (expect delete_task confirmation action)',
     expectAction: 'delete_task',
+  },
+  {
+    input: 'good morning',
+    description: 'Greeting (no DB write)',
+    expectAction: null,
+  },
+  {
+    input: 'explain TCP handshake',
+    description: 'General CS question (concise, no DB write)',
+    expectAction: null,
+  },
+  {
+    input: 'uhhh',
+    description: 'STT filler noise (filtered, no DB write)',
+    expectAction: null,
+    expectNoiseFiltered: true,
+  },
+  {
+    input: 'add a schedule at 3 PM',
+    description: 'Schedule creation (expect set_reminder)',
+    expectAction: 'set_reminder',
+  },
+  {
+    input: 'what is on my plate today?',
+    description: 'Schedule query (read-only query_tasks or none)',
+    expectAction: ['query_tasks', null],
   },
 ];
 
@@ -218,10 +244,10 @@ async function main(): Promise<void> {
         notes.push(`LLM emitted ${actualActionType} (blocked by noise filter)`);
       }
     } else if (Array.isArray(testCase.expectAction)) {
-      if (!actualActionType || !testCase.expectAction.includes(actualActionType)) {
+      if (!testCase.expectAction.includes(actualActionType)) {
         passed = false;
         notes.push(
-          `expected one of [${testCase.expectAction.join(', ')}], got ${actualActionType ?? 'none'}`
+          `expected one of [${testCase.expectAction.map((a) => a ?? 'none').join(', ')}], got ${actualActionType ?? 'none'}`
         );
       }
     } else if (actualActionType !== testCase.expectAction) {
