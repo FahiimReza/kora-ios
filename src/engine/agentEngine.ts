@@ -147,8 +147,8 @@ export const QUICK_REPLIES: string[] = [
 export const STORAGE_KEY = 'kora_offline_agent_state_v5';
 
 export const NOISE_FILLER_PATTERNS: RegExp[] = [
-  /^(hi|hey|hello|yo|sup|ok|okay|yeah|yep|yup|yes|no|nope|nah|um+|uh+|hmm+|hm+|ah+|oh+|not|im|i'm|the|and|but|so|well|test|testing|mic|kora|cancel|confirm)[.!?,\s]*$/i,
-  /^(how are you|what's up|whats up|good morning|good afternoon|good evening|good night|thank you|thanks|bye|goodbye|never mind|nevermind|yes,?\s+delete\s+it|keep\s+it)[.!?,\s]*$/i,
+  /^(hi|hey|hello|yo|sup|ok|okay|yeah|yep|yup|yes|no|nope|nah|um+|uh+|hmm+|hm+|ah+|oh+|not|im|i'm|the|and|but|so|well|test|testing|mic|kora|cancel|confirm|inform|good|fine)[.!?,\s]*$/i,
+  /^(how are you|what's up|whats up|good morning|good afternoon|good evening|good night|thank you|thanks|bye|goodbye|never mind|nevermind|yes,?\s+delete\s+it|keep\s+it|i'?m\s+fine.*|doing\s+well.*)[.!?,\s]*$/i,
 ];
 
 const STOP_WORDS = new Set([
@@ -347,7 +347,17 @@ export function isTimelineNoise(rawText: string): boolean {
 }
 
 export function filterNoiseTimelineEntries(entries: SpokenLogEntry[]): SpokenLogEntry[] {
-  return entries.filter((entry) => !isTimelineNoise(entry.summary));
+  const seen = new Set<string>();
+  const clean: SpokenLogEntry[] = [];
+  for (const entry of entries) {
+    if (isTimelineNoise(entry.summary)) continue;
+    const key = entry.summary.replace(/\s+/g, ' ').trim().toLowerCase();
+    // Dedupe identical reminder/activity entries accumulated on the timeline
+    if (seen.has(key)) continue;
+    seen.add(key);
+    clean.push(entry);
+  }
+  return clean;
 }
 
 export function isActivityReportWithoutReminderCue(rawText: string): boolean {

@@ -146,9 +146,9 @@ export function EngineScreen({
 
   const statusDotColor =
     llmStatus === 'loaded'
-      ? COLORS.emerald
+      ? COLORS.liveDot
       : llmStatus === 'initializing' || llmStatus === 'importing'
-        ? COLORS.emeraldLight
+        ? COLORS.accentLight
         : llmStatus === 'error'
           ? COLORS.danger
           : COLORS.textSubtle;
@@ -226,7 +226,7 @@ export function EngineScreen({
             <View style={styles.modelMeta}>
               <Text style={styles.fieldLabel}>Selected Model</Text>
               <Text style={styles.modelName} numberOfLines={1}>
-                {activeModel.name}
+                {activeModel.fileUri ? activeModel.name : 'No model imported'}
               </Text>
             </View>
             <Text style={styles.modelSize}>~{activeModel.sizeMb} MB</Text>
