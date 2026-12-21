@@ -43,6 +43,7 @@ interface LiveAgentScreenProps {
   onToggleMicPause: () => void;
   onEndOrResumeSession: () => void;
   onSendQuickReply: (text: string) => void;
+  onConfirmPending?: (decision: 'confirm' | 'cancel') => void;
   onOrbTap: () => void;
   onOpenMemory: () => void;
   onOpenEngine: () => void;
@@ -85,6 +86,7 @@ export function LiveAgentScreen({
   onToggleMicPause,
   onEndOrResumeSession,
   onSendQuickReply,
+  onConfirmPending,
   onOrbTap,
   onOpenMemory,
   onOpenEngine,
@@ -106,8 +108,13 @@ export function LiveAgentScreen({
   const isEnded = store.voiceState === 'ended';
   const isPaused = store.voiceState === 'paused' || store.voiceState === 'idle';
   const isSpeaking = store.voiceState === 'speaking';
-  const isThinking = store.voiceState === 'thinking';
-  const isLive = store.voiceState === 'listening' || isSpeaking || isThinking;
+  const isThinking = store.voiceState === 'thinking' || store.voiceState === 'settling';
+  const isLive =
+    store.voiceState === 'listening' ||
+    store.voiceState === 'settling' ||
+    store.voiceState === 'cooldown' ||
+    isSpeaking ||
+    isThinking;
 
   useEffect(() => {
     if (autoOpenComposerKey > 0) {
@@ -267,6 +274,29 @@ export function LiveAgentScreen({
           </View>
         )}
       </ScrollView>
+
+      {/* Optional Quick Confirmation Bar for Destructive/Ambiguous Voice Actions */}
+      {store.pendingConfirmation && onConfirmPending && (
+        <View style={styles.confirmStrip}>
+          <Text style={styles.confirmStripText} numberOfLines={2}>
+            {store.pendingConfirmation.prompt}
+          </Text>
+          <View style={styles.confirmStripBtns}>
+            <Pressable
+              onPress={() => onConfirmPending('confirm')}
+              style={({ pressed }) => [styles.confirmYesBtn, pressed && styles.pressed]}
+            >
+              <Text style={styles.confirmYesText}>Yes</Text>
+            </Pressable>
+            <Pressable
+              onPress={() => onConfirmPending('cancel')}
+              style={({ pressed }) => [styles.confirmNoBtn, pressed && styles.pressed]}
+            >
+              <Text style={styles.confirmNoText}>Cancel</Text>
+            </Pressable>
+          </View>
+        </View>
+      )}
 
       {/* Optional Quick Typed Reply Drawer */}
       {composerOpen && (
@@ -556,6 +586,53 @@ const styles = StyleSheet.create({
     fontSize: 14,
     lineHeight: 20,
     fontStyle: 'italic',
+    color: COLORS.textSecondary,
+  },
+  confirmStrip: {
+    marginTop: 6,
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: 'rgba(239,68,68,0.4)',
+    backgroundColor: 'rgba(239,68,68,0.08)',
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    gap: 8,
+  },
+  confirmStripText: {
+    fontSize: 12,
+    lineHeight: 17,
+    color: COLORS.textPrimary,
+  },
+  confirmStripBtns: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  confirmYesBtn: {
+    flex: 1,
+    minHeight: 34,
+    borderRadius: 10,
+    backgroundColor: COLORS.danger,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  confirmYesText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: COLORS.textPrimary,
+  },
+  confirmNoBtn: {
+    flex: 1,
+    minHeight: 34,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    backgroundColor: COLORS.surface,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  confirmNoText: {
+    fontSize: 12,
+    fontWeight: '600',
     color: COLORS.textSecondary,
   },
   composerCard: {

@@ -1,10 +1,11 @@
 import { initLlama, type LlamaContext } from 'llama.rn';
-import type { LlmRuntimeStatus } from '../engine/types';
+import type { BenchmarkResult, LlmRuntimeStatus } from '../engine/types';
 import { verifyModelFile } from './modelStorageService';
 
 export interface LlmGenerationResult {
   text: string;
   latencyMs: number;
+  firstTokenMs: number | null;
   tokensPredicted: number | null;
   tokensPerSecond: number | null;
   aborted: boolean;
@@ -13,6 +14,8 @@ export interface LlmGenerationResult {
 class LlmService {
   private context: LlamaContext | null = null;
   private loadedFileUri: string | null = null;
+  private loadedContextLength = 1024;
+  private lastInitMs: number | null = null;
   private status: LlmRuntimeStatus = 'unloaded';
   private lastError: string | null = null;
   private activeRunId = 0;
@@ -24,6 +27,14 @@ class LlmService {
 
   getLoadedFileUri(): string | null {
     return this.loadedFileUri;
+  }
+
+  getLoadedContextLength(): number {
+    return this.loadedContextLength;
+  }
+
+  getLastInitMs(): number | null {
+    return this.lastInitMs;
   }
 
   getLastError(): string | null {
@@ -45,7 +56,7 @@ class LlmService {
 
   async loadModel(
     fileUri: string,
-    options?: { gpuLayers?: number }
+    options?: { gpuLayers?: number; contextLength?: number }
   ): Promise<{ ok: boolean; status: LlmRuntimeStatus; error: string | null }> {
     if (!fileUri) {
       this.status = 'error';
@@ -53,13 +64,24 @@ class LlmService {
       return { ok: false, status: this.status, error: this.lastError };
     }
 
-    if (this.context && this.loadedFileUri === fileUri && this.status === 'loaded') {
+    const safeContextLength = Math.max(
+      1024,
+      Math.min(1536, Math.round(options?.contextLength ?? 1024))
+    );
+
+    if (
+      this.context &&
+      this.loadedFileUri === fileUri &&
+      this.loadedContextLength === safeContextLength &&
+      this.status === 'loaded'
+    ) {
       return { ok: true, status: 'loaded', error: null };
     }
 
-    // Tear down any previous context cleanly first
+    // Strict single-context guarantee: always release previous LlamaContext before initLlama
     await this.unloadModel('initializing');
     this.lastError = null;
+    this.lastInitMs = null;
 
     // 1. Verify file exists and is non-zero in app storage before calling initLlama
     const verification = await verifyModelFile(fileUri);
@@ -72,14 +94,15 @@ class LlmService {
     }
 
     // 2. Initialize llama.rn with safe iPhone 11 (A13, 4 GB RAM) settings
-    // gpuLayers defaults to 24 (safe Metal partial offload) instead of forcing all 99 layers
+    // gpuLayers defaults to 24 (safe Metal partial offload) and use_mlock is strictly false
     const safeGpuLayers = Math.max(0, Math.min(99, Math.round(options?.gpuLayers ?? 24)));
     const normalizedPath = fileUri.replace(/^file:\/\//, '');
+    const initStart = Date.now();
 
     try {
       const ctx = await initLlama({
         model: normalizedPath,
-        n_ctx: 1024,
+        n_ctx: safeContextLength,
         n_threads: 4,
         n_gpu_layers: safeGpuLayers,
         use_mlock: false,
@@ -89,14 +112,17 @@ class LlmService {
         throw new Error('initLlama returned an empty context handle.');
       }
 
+      this.lastInitMs = Math.max(1, Date.now() - initStart);
       this.context = ctx;
       this.loadedFileUri = fileUri;
+      this.loadedContextLength = safeContextLength;
       this.status = 'loaded';
       this.lastError = null;
       return { ok: true, status: 'loaded', error: null };
     } catch (err) {
       this.context = null;
       this.loadedFileUri = null;
+      this.lastInitMs = null;
       this.status = 'error';
       this.lastError =
         err instanceof Error
@@ -149,21 +175,30 @@ class LlmService {
     const runId = ++this.activeRunId;
     this.isGenerating = true;
     const startMs = Date.now();
+    let firstTokenMs: number | null = null;
 
     try {
-      const result = await this.context.completion({
-        prompt,
-        n_predict: maxTokens,
-        temperature: 0.4,
-        top_p: 0.9,
-        stop: ['<|im_end|>', '<|endoftext|>', '</s>', '\nUser:', '\n<|im_start|>'],
-      });
+      const result = await this.context.completion(
+        {
+          prompt,
+          n_predict: maxTokens,
+          temperature: 0.4,
+          top_p: 0.9,
+          stop: ['<|im_end|>', '<|endoftext|>', '</s>', '\nUser:', '\n<|im_start|>'],
+        },
+        () => {
+          if (firstTokenMs === null) {
+            firstTokenMs = Math.max(1, Date.now() - startMs);
+          }
+        }
+      );
 
       const latencyMs = Math.max(1, Date.now() - startMs);
       if (runId !== this.activeRunId) {
         return {
           text: '',
           latencyMs,
+          firstTokenMs,
           tokensPredicted: null,
           tokensPerSecond: null,
           aborted: true,
@@ -181,6 +216,7 @@ class LlmService {
       return {
         text: result.text ?? '',
         latencyMs,
+        firstTokenMs: firstTokenMs ?? latencyMs,
         tokensPredicted,
         tokensPerSecond,
         aborted: false,
@@ -189,6 +225,74 @@ class LlmService {
       if (runId === this.activeRunId) {
         this.isGenerating = false;
       }
+    }
+  }
+
+  /**
+   * Benchmarks the currently loaded GGUF model (init time, TTFT, output tok/s,
+   * and estimated context/RAM footprint) for comparing 0.5B vs 1.5B on iPhone 11.
+   */
+  async benchmarkModel(
+    modelName = 'Loaded GGUF',
+    estimatedRamGb = 1.4
+  ): Promise<BenchmarkResult> {
+    if (!this.isLoaded()) {
+      return {
+        ok: false,
+        modelName,
+        initMs: this.lastInitMs,
+        firstTokenMs: 0,
+        totalMs: 0,
+        tokensPredicted: null,
+        tokensPerSecond: null,
+        estimatedRamGb,
+        contextLength: this.loadedContextLength,
+        error: 'Model is not loaded. Import and load a .gguf file first.',
+      };
+    }
+
+    try {
+      const benchPrompt =
+        '<|im_start|>system\nAnswer concisely in one short sentence.<|im_end|>\n<|im_start|>user\nList two study tips for a security exam.<|im_end|>\n<|im_start|>assistant\n';
+      const result = await this.generateResponse(benchPrompt, 48);
+      if (result.aborted) {
+        return {
+          ok: false,
+          modelName,
+          initMs: this.lastInitMs,
+          firstTokenMs: result.firstTokenMs ?? 0,
+          totalMs: result.latencyMs,
+          tokensPredicted: null,
+          tokensPerSecond: null,
+          estimatedRamGb,
+          contextLength: this.loadedContextLength,
+          error: 'Benchmark aborted.',
+        };
+      }
+      return {
+        ok: true,
+        modelName,
+        initMs: this.lastInitMs,
+        firstTokenMs: result.firstTokenMs ?? result.latencyMs,
+        totalMs: result.latencyMs,
+        tokensPredicted: result.tokensPredicted,
+        tokensPerSecond: result.tokensPerSecond,
+        estimatedRamGb,
+        contextLength: this.loadedContextLength,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        modelName,
+        initMs: this.lastInitMs,
+        firstTokenMs: 0,
+        totalMs: 0,
+        tokensPredicted: null,
+        tokensPerSecond: null,
+        estimatedRamGb,
+        contextLength: this.loadedContextLength,
+        error: err instanceof Error ? err.message : 'Benchmark failed.',
+      };
     }
   }
 

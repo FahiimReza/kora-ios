@@ -16,9 +16,11 @@ export interface VoiceListenerCallbacks {
   onFinalTranscript: (text: string) => void;
   onError: (message: string) => void;
   onSpeechStart?: () => void;
+  onSettling?: (text: string) => void;
 }
 
-const SETTLE_DEBOUNCE_MS = 700;
+export const SETTLE_DEBOUNCE_MS = 700;
+export const COOLDOWN_AFTER_TTS_MS = 350;
 const SILENCE_FALLBACK_MS = 1350;
 
 class VoiceService {
@@ -174,6 +176,9 @@ class VoiceService {
 
   private scheduleSettleCommit(turnId: number) {
     this.clearTimers();
+    if (this.candidateTranscriptRef.current) {
+      this.callbacks?.onSettling?.(this.candidateTranscriptRef.current);
+    }
     this.settleTimer = setTimeout(() => {
       this.settleTimer = null;
       if (this.isCurrentTurn(turnId) && this.candidateTranscriptRef.current) {

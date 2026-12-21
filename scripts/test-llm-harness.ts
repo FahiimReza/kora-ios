@@ -17,7 +17,7 @@ const CANDIDATE_BASE_URLS = [
 interface TestCase {
   input: string;
   description: string;
-  expectAction: AgentAction['action'] | null;
+  expectAction: AgentAction['action'] | AgentAction['action'][] | null;
   expectNoiseFiltered?: boolean;
   expectConcise?: boolean;
 }
@@ -55,6 +55,21 @@ const TEST_CASES: TestCase[] = [
     description: 'Reminder request (expect set_reminder action)',
     expectAction: 'set_reminder',
   },
+  {
+    input: 'Set a goal to study two hours daily',
+    description: 'Goal creation (expect set_goal)',
+    expectAction: 'set_goal',
+  },
+  {
+    input: 'I already finished the security midterm notes',
+    description: 'Fuzzy completion (expect complete_task)',
+    expectAction: ['complete_task', 'log_activity'],
+  },
+  {
+    input: 'delete the Algorithms Problem Set 4 task',
+    description: 'Destructive delete (expect delete_task confirmation action)',
+    expectAction: 'delete_task',
+  },
 ];
 
 async function detectServerUrl(): Promise<string> {
@@ -75,10 +90,13 @@ async function detectServerUrl(): Promise<string> {
   );
 }
 
-async function runCompletion(baseUrl: string, prompt: string): Promise<string> {
+async function runCompletion(
+  baseUrl: string,
+  prompt: string
+): Promise<{ text: string; tokensPredicted: number | null; elapsedMs: number; tokPerSec: number | null }> {
   const stop = ['<|im_end|>', '<|endoftext|>', '</s>', '<|im_start|>'];
+  const start = Date.now();
 
-  // Prefer llama-server native /completion (closest to llama.rn prompt execution)
   try {
     const res = await fetch(`${baseUrl}/completion`, {
       method: 'POST',
@@ -92,9 +110,22 @@ async function runCompletion(baseUrl: string, prompt: string): Promise<string> {
       }),
     });
     if (res.ok) {
-      const data = (await res.json()) as { content?: string };
+      const data = (await res.json()) as {
+        content?: string;
+        tokens_predicted?: number;
+        timings?: { predicted_per_second?: number };
+      };
+      const elapsedMs = Math.max(1, Date.now() - start);
+      const tokensPredicted =
+        typeof data.tokens_predicted === 'number' ? data.tokens_predicted : null;
+      const tokPerSec =
+        typeof data.timings?.predicted_per_second === 'number'
+          ? Number(data.timings.predicted_per_second.toFixed(1))
+          : tokensPredicted
+            ? Number((tokensPredicted / (elapsedMs / 1000)).toFixed(1))
+            : null;
       if (typeof data.content === 'string') {
-        return data.content;
+        return { text: data.content, tokensPredicted, elapsedMs, tokPerSec };
       }
     }
   } catch {
@@ -120,11 +151,22 @@ async function runCompletion(baseUrl: string, prompt: string): Promise<string> {
 
   const data = (await res.json()) as {
     choices?: Array<{ text?: string }>;
+    usage?: { completion_tokens?: number };
   };
-  return data.choices?.[0]?.text ?? '';
+  const elapsedMs = Math.max(1, Date.now() - start);
+  const tokensPredicted = data.usage?.completion_tokens ?? null;
+  const tokPerSec = tokensPredicted
+    ? Number((tokensPredicted / (elapsedMs / 1000)).toFixed(1))
+    : null;
+  return {
+    text: data.choices?.[0]?.text ?? '',
+    tokensPredicted,
+    elapsedMs,
+    tokPerSec,
+  };
 }
 
-function truncate(text: string, max = 120): string {
+function truncate(text: string, max = 140): string {
   const singleLine = text.replace(/\r?\n/g, ' \\n ').trim();
   if (singleLine.length <= max) return singleLine;
   return `${singleLine.slice(0, max - 3)}...`;
@@ -132,6 +174,7 @@ function truncate(text: string, max = 120): string {
 
 function formatAction(parsed: ParsedLlmResponse): string {
   if (!parsed.action) return 'none';
+  if (parsed.actions.length > 1) return JSON.stringify(parsed.actions);
   return JSON.stringify(parsed.action);
 }
 
@@ -144,6 +187,7 @@ interface CaseResult {
   passed: boolean;
   note: string;
   elapsedMs: number;
+  tokPerSec: number | null;
 }
 
 async function main(): Promise<void> {
@@ -158,11 +202,8 @@ async function main(): Promise<void> {
     const noiseFiltered = isTimelineNoise(testCase.input);
     const casualFlagged = isCasualGreetingOrQuestion(testCase.input);
 
-    const start = Date.now();
-    const raw = await runCompletion(baseUrl, prompt);
-    const elapsedMs = Date.now() - start;
-
-    const parsed: ParsedLlmResponse = parseLlmResponse(raw);
+    const completion = await runCompletion(baseUrl, prompt);
+    const parsed: ParsedLlmResponse = parseLlmResponse(completion.text, testCase.input);
     const actualActionType = parsed.action?.action ?? null;
 
     let passed = true;
@@ -174,7 +215,14 @@ async function main(): Promise<void> {
         notes.push('isTimelineNoise returned false');
       }
       if (actualActionType !== null) {
-        notes.push(`LLM emitted unexpected action=${actualActionType} (blocked by noise filter)`);
+        notes.push(`LLM emitted ${actualActionType} (blocked by noise filter)`);
+      }
+    } else if (Array.isArray(testCase.expectAction)) {
+      if (!actualActionType || !testCase.expectAction.includes(actualActionType)) {
+        passed = false;
+        notes.push(
+          `expected one of [${testCase.expectAction.join(', ')}], got ${actualActionType ?? 'none'}`
+        );
       }
     } else if (actualActionType !== testCase.expectAction) {
       passed = false;
@@ -187,22 +235,16 @@ async function main(): Promise<void> {
       notes.push('hadMalformedJson=true');
     }
 
-    if (testCase.expectConcise) {
-      const wordCount = parsed.reply.split(/\s+/).filter(Boolean).length;
-      if (wordCount > 55) {
-        notes.push(`verbose reply (${wordCount} words)`);
-      }
-    }
-
     results.push({
       testCase,
-      raw,
+      raw: completion.text,
       parsed,
       noiseFiltered,
       casualFlagged,
       passed,
       note: notes.join('; ') || 'ok',
-      elapsedMs,
+      elapsedMs: completion.elapsedMs,
+      tokPerSec: completion.tokPerSec,
     });
   }
 
@@ -211,10 +253,10 @@ async function main(): Promise<void> {
     [
       'Status'.padEnd(6),
       'Input'.padEnd(32),
-      'Exp'.padEnd(13),
-      'Got'.padEnd(13),
+      'Got'.padEnd(14),
       'Noise'.padEnd(6),
       'Time'.padEnd(7),
+      'Tok/s'.padEnd(7),
       'Note',
     ].join(' | ')
   );
@@ -229,10 +271,10 @@ async function main(): Promise<void> {
       [
         (r.passed ? 'PASS' : 'FAIL').padEnd(6),
         inputShort.padEnd(32),
-        (r.testCase.expectAction ?? 'none').padEnd(13),
-        (r.parsed.action?.action ?? 'none').padEnd(13),
+        (r.parsed.action?.action ?? 'none').padEnd(14),
         (r.noiseFiltered ? 'yes' : 'no').padEnd(6),
         `${r.elapsedMs}ms`.padEnd(7),
+        (r.tokPerSec ? `${r.tokPerSec}` : '—').padEnd(7),
         r.note,
       ].join(' | ')
     );
@@ -241,19 +283,20 @@ async function main(): Promise<void> {
   console.log('\n=== Detailed Raw Replies & Parsed Actions ===\n');
   for (const [idx, r] of results.entries()) {
     console.log(`[${idx + 1}] ${r.passed ? 'PASS' : 'FAIL'} — "${r.testCase.input}"`);
-    console.log(`    Expected : ${r.testCase.description}`);
-    console.log(`    Flags    : isTimelineNoise=${r.noiseFiltered}, isCasualGreetingOrQuestion=${r.casualFlagged}`);
-    console.log(`    Raw LLM  : ${truncate(r.raw, 220)}`);
+    console.log(`    Raw LLM  : ${truncate(r.raw, 200)}`);
     console.log(`    Reply    : ${r.parsed.reply}`);
-    console.log(`    Action   : ${formatAction(r.parsed)}`);
-    if (r.parsed.hadMalformedJson) {
-      console.log(`    Warning  : malformed/truncated JSON stripped`);
-    }
-    console.log();
+    console.log(`    Action   : ${formatAction(r.parsed)}\n`);
   }
 
   const passedCount = results.filter((r) => r.passed).length;
-  console.log(`Summary: ${passedCount}/${results.length} passed.`);
+  const avgMs = Math.round(
+    results.reduce((acc, r) => acc + r.elapsedMs, 0) / Math.max(1, results.length)
+  );
+  const tpsVals = results.map((r) => r.tokPerSec).filter((v): v is number => v !== null);
+  const avgTps = tpsVals.length
+    ? (tpsVals.reduce((a, b) => a + b, 0) / tpsVals.length).toFixed(1)
+    : '—';
+  console.log(`Summary: ${passedCount}/${results.length} passed | avg latency: ${avgMs}ms | avg tok/s: ${avgTps}`);
   if (passedCount !== results.length) {
     process.exitCode = 1;
   }

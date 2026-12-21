@@ -73,15 +73,17 @@ export async function syncDailyCheckInNotifications(
 
 /**
  * Schedules a one-off local notification for voice-requested reminders
- * (e.g. "In 25 min" or "9:15 PM").
+ * (e.g. "In 25 min" or "9:15 PM") and returns the notification identifier.
+ * Gracefully returns null if permissions are denied so the voice loop never crashes.
  */
-export async function scheduleOneOffReminder(
+export async function scheduleReminderNotification(
   timeLabel: string,
-  message?: string
-): Promise<void> {
+  message?: string,
+  reminderId?: string
+): Promise<string | null> {
   try {
     const hasPermission = await requestNotificationPermissions();
-    if (!hasPermission) return;
+    if (!hasPermission) return null;
 
     const body = message || `Time for your scheduled Kora nudge (${timeLabel}).`;
 
@@ -89,11 +91,11 @@ export async function scheduleOneOffReminder(
     const relMatch = timeLabel.match(/^in\s+(\d{1,3})\s*min/i);
     if (relMatch) {
       const minutes = Math.max(1, Number(relMatch[1]));
-      await Notifications.scheduleNotificationAsync({
+      return await Notifications.scheduleNotificationAsync({
         content: {
           title: 'Kora Reminder',
           body,
-          data: { kind: 'voice_reminder' },
+          data: { kind: 'voice_reminder', reminderId },
           sound: true,
         },
         trigger: {
@@ -101,12 +103,11 @@ export async function scheduleOneOffReminder(
           seconds: minutes * 60,
         },
       });
-      return;
     }
 
     // Clock time: e.g. "9:15 PM"
     const parsed = parseTimeLabelToHourMinute(timeLabel);
-    if (!parsed) return;
+    if (!parsed) return null;
 
     const now = new Date();
     const target = new Date();
@@ -115,11 +116,11 @@ export async function scheduleOneOffReminder(
       target.setDate(target.getDate() + 1);
     }
 
-    await Notifications.scheduleNotificationAsync({
+    return await Notifications.scheduleNotificationAsync({
       content: {
         title: 'Kora Reminder',
         body,
-        data: { kind: 'voice_reminder' },
+        data: { kind: 'voice_reminder', reminderId },
         sound: true,
       },
       trigger: {
@@ -129,5 +130,24 @@ export async function scheduleOneOffReminder(
     });
   } catch (err) {
     console.warn('[Notifications] Failed to schedule reminder:', err);
+    return null;
   }
+}
+
+export async function cancelScheduledNotification(
+  notificationId?: string | null
+): Promise<void> {
+  if (!notificationId) return;
+  try {
+    await Notifications.cancelScheduledNotificationAsync(notificationId);
+  } catch (err) {
+    console.warn('[Notifications] Failed to cancel reminder notification:', err);
+  }
+}
+
+export async function scheduleOneOffReminder(
+  timeLabel: string,
+  message?: string
+): Promise<string | null> {
+  return scheduleReminderNotification(timeLabel, message);
 }

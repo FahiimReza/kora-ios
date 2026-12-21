@@ -18,18 +18,23 @@ import {
   applyAgentAction,
   buildLlmPrompt,
   cleanupNoiseFromTimeline,
+  completeTaskInStore,
   createInitialState,
   deleteTimelineEntry,
+  detectConfirmationIntent,
+  executeAgentAction,
   focusMemoryItem,
   forgetMemoryItem,
   generateProactiveNudge,
   isCasualGreetingOrQuestion,
   parseLlmResponse,
   processUserMessage,
+  resolvePendingConfirmation,
   startNewMemoryPrompt,
   updateMemoryItem,
   type AgentAction,
   type AgentStore,
+  type BenchmarkResult,
   type EngineSettings,
   type LlmRuntimeStatus,
   type LocalModelOption,
@@ -48,10 +53,11 @@ import {
 import { llmService } from './src/services/llmService';
 import { importGgufFromFiles, listLocalGgufModels } from './src/services/modelStorageService';
 import {
-  scheduleOneOffReminder,
+  cancelScheduledNotification,
+  scheduleReminderNotification,
   syncDailyCheckInNotifications,
 } from './src/services/notificationService';
-import { voiceService } from './src/services/voiceService';
+import { COOLDOWN_AFTER_TTS_MS, voiceService } from './src/services/voiceService';
 import { COLORS } from './src/theme/colors';
 
 const NAV_ITEMS: { id: NavTab; label: string; icon: typeof AudioWaveform }[] = [
@@ -84,6 +90,7 @@ export default function App() {
   const isProcessingTurnRef = useRef(false);
   const reinitInFlightRef = useRef(false);
   const activeTabRef = useRef(activeTab);
+  const cooldownTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     storeRef.current = store;
@@ -94,20 +101,23 @@ export default function App() {
   }, [activeTab]);
 
   // Helper to honestly initialize a real local .gguf file
-  const initializeLocalModel = useCallback(async (fileUri: string, gpuLayers: number) => {
-    if (reinitInFlightRef.current) return;
-    reinitInFlightRef.current = true;
-    setLlmStatus('initializing');
-    setLlmError(null);
+  const initializeLocalModel = useCallback(
+    async (fileUri: string, gpuLayers: number, contextLength = 1024) => {
+      if (reinitInFlightRef.current) return;
+      reinitInFlightRef.current = true;
+      setLlmStatus('initializing');
+      setLlmError(null);
 
-    try {
-      const result = await llmService.loadModel(fileUri, { gpuLayers });
-      setLlmStatus(result.status);
-      setLlmError(result.error);
-    } finally {
-      reinitInFlightRef.current = false;
-    }
-  }, []);
+      try {
+        const result = await llmService.loadModel(fileUri, { gpuLayers, contextLength });
+        setLlmStatus(result.status);
+        setLlmError(result.error);
+      } finally {
+        reinitInFlightRef.current = false;
+      }
+    },
+    []
+  );
 
   // 1. Hydrate SQLite, verified .gguf files on disk, and Kokoro/iOS voices on mount
   useEffect(() => {
@@ -215,6 +225,10 @@ export default function App() {
 
   const speakAndMaybeRelisten = useCallback(
     async (replyText: string, settings: EngineSettings) => {
+      if (cooldownTimerRef.current) {
+        clearTimeout(cooldownTimerRef.current);
+        cooldownTimerRef.current = null;
+      }
       const voice =
         availableVoices.find((v) => v.id === settings.selectedVoiceId) ??
         availableVoices[0];
@@ -230,7 +244,20 @@ export default function App() {
             activeTabRef.current === 'agent' &&
             storeRef.current.voiceState !== 'ended'
           ) {
-            startListeningCycle();
+            // Explicit cooldown (350ms) so speaker audio never leaks back into STT
+            setStore((prev) =>
+              prev.voiceState === 'ended' ? prev : { ...prev, voiceState: 'cooldown' }
+            );
+            cooldownTimerRef.current = setTimeout(() => {
+              cooldownTimerRef.current = null;
+              if (
+                shouldContinueLoopRef.current &&
+                activeTabRef.current === 'agent' &&
+                storeRef.current.voiceState !== 'ended'
+              ) {
+                startListeningCycle();
+              }
+            }, COOLDOWN_AFTER_TTS_MS);
           } else {
             setStore((prev) =>
               prev.voiceState === 'speaking' ? { ...prev, voiceState: 'idle' } : prev
@@ -259,6 +286,28 @@ export default function App() {
       let wasAborted = false;
 
       try {
+        // Handle pending destructive confirmation replies first (without polluting timeline)
+        if (storeRef.current.pendingConfirmation) {
+          const decision = detectConfirmationIntent(text);
+          if (decision) {
+            const resolved = resolvePendingConfirmation(storeRef.current, decision);
+            if (resolved.cancelledReminderId) {
+              const target = storeRef.current.reminders.find(
+                (r) => r.id === resolved.cancelledReminderId
+              );
+              cancelScheduledNotification(target?.notificationId).catch(() => {});
+            }
+            nextStateSnapshot = appendConversationTurn(
+              resolved.nextState,
+              text,
+              resolved.agentReply
+            );
+            setStore(nextStateSnapshot);
+            await speakAndMaybeRelisten(resolved.agentReply, nextStateSnapshot.settings);
+            return;
+          }
+        }
+
         if (llmService.isLoaded()) {
           const prompt = buildLlmPrompt(text, storeRef.current);
           const result = await llmService.generateResponse(prompt);
@@ -267,24 +316,45 @@ export default function App() {
             return;
           }
 
-          const parsed = parseLlmResponse(result.text);
+          const parsed = parseLlmResponse(result.text, text);
           agentReply = parsed.reply;
           // Guard: casual greetings/Q&A must NEVER trigger DB mutations
-          parsedAction = isCasualGreetingOrQuestion(text) ? null : parsed.action;
+          const actionsToRun = isCasualGreetingOrQuestion(text)
+            ? []
+            : parsed.actions.length > 0
+              ? parsed.actions
+              : parsed.action
+                ? [parsed.action]
+                : [];
+          parsedAction = actionsToRun[0] ?? null;
 
           nextStateSnapshot = appendConversationTurn(storeRef.current, text, agentReply);
-          if (parsedAction) {
-            nextStateSnapshot = applyAgentAction(nextStateSnapshot, parsedAction);
+          for (const act of actionsToRun) {
+            const exec = executeAgentAction(nextStateSnapshot, act);
+            nextStateSnapshot = exec.nextState;
+            if (exec.scheduledReminder) {
+              scheduleReminderNotification(
+                exec.scheduledReminder.timeLabel,
+                exec.scheduledReminder.message,
+                exec.scheduledReminder.id
+              ).catch(() => {});
+            }
+            if (exec.pendingConfirmation && !parsed.reply) {
+              agentReply = exec.reply;
+            }
           }
         } else {
           const result = processUserMessage(storeRef.current, text);
           agentReply = result.agentReply;
           parsedAction = result.didMutateMemory ? result.action : null;
           nextStateSnapshot = result.nextState;
-        }
-
-        if (parsedAction?.action === 'set_reminder') {
-          scheduleOneOffReminder(parsedAction.time, parsedAction.message);
+          if (result.scheduledReminder) {
+            scheduleReminderNotification(
+              result.scheduledReminder.timeLabel,
+              result.scheduledReminder.message,
+              result.scheduledReminder.id
+            ).catch(() => {});
+          }
         }
 
         setStore(nextStateSnapshot);
@@ -309,6 +379,12 @@ export default function App() {
       onPartialTranscript: (text) => {
         if (voiceService.getIsSpeaking()) return;
         setLivePartialTranscript(text);
+      },
+      onSettling: () => {
+        if (voiceService.getIsSpeaking()) return;
+        setStore((prev) =>
+          prev.voiceState === 'listening' ? { ...prev, voiceState: 'settling' } : prev
+        );
       },
       onFinalTranscript: (text) => {
         if (voiceService.getIsSpeaking()) return;
@@ -489,7 +565,11 @@ export default function App() {
       }));
 
       if (model.fileUri) {
-        await initializeLocalModel(model.fileUri, storeRef.current.settings.gpuLayers);
+        await initializeLocalModel(
+          model.fileUri,
+          storeRef.current.settings.gpuLayers,
+          storeRef.current.settings.contextLength ?? model.contextLength ?? 1024
+        );
       } else {
         await llmService.unloadModel('unloaded');
         setLlmStatus('unloaded');
@@ -525,7 +605,11 @@ export default function App() {
       setLlmError('No .gguf file imported yet. Tap Models → Import .GGUF from Files app.');
       return;
     }
-    await initializeLocalModel(uri, storeRef.current.settings.gpuLayers);
+    await initializeLocalModel(
+      uri,
+      storeRef.current.settings.gpuLayers,
+      storeRef.current.settings.contextLength ?? 1024
+    );
   }, [initializeLocalModel]);
 
   const handleUnloadModel = useCallback(async () => {
@@ -537,6 +621,55 @@ export default function App() {
   const handleTestModel = useCallback(async (): Promise<ModelTestResult> => {
     return llmService.testModel();
   }, []);
+
+  const handleBenchmarkModel = useCallback(async (): Promise<BenchmarkResult> => {
+    const active = storeRef.current.settings.activeModel;
+    return llmService.benchmarkModel(active.name, active.ramUsedGb);
+  }, []);
+
+  const handleCompleteMemoryItem = useCallback((itemId: string) => {
+    setStore((prev) => completeTaskInStore(prev, itemId));
+  }, []);
+
+  const handleToggleGoal = useCallback((goalId: string) => {
+    setStore((prev) => ({
+      ...prev,
+      goals: prev.goals.map((g) =>
+        g.id === goalId
+          ? {
+              ...g,
+              status: g.status === 'completed' ? 'active' : 'completed',
+              updatedAt: Date.now(),
+            }
+          : g
+      ),
+    }));
+  }, []);
+
+  const handleCancelReminder = useCallback((reminderId: string) => {
+    const target = storeRef.current.reminders.find((r) => r.id === reminderId);
+    cancelScheduledNotification(target?.notificationId).catch(() => {});
+    setStore((prev) => ({
+      ...prev,
+      reminders: prev.reminders.map((r) =>
+        r.id === reminderId ? { ...r, status: 'cancelled' } : r
+      ),
+    }));
+  }, []);
+
+  const handleConfirmPending = useCallback(
+    (decision: 'confirm' | 'cancel') => {
+      const resolved = resolvePendingConfirmation(storeRef.current, decision);
+      if (resolved.cancelledReminderId) {
+        const target = storeRef.current.reminders.find(
+          (r) => r.id === resolved.cancelledReminderId
+        );
+        cancelScheduledNotification(target?.notificationId).catch(() => {});
+      }
+      setStore(resolved.nextState);
+    },
+    []
+  );
 
   const handleStopVoicePreview = useCallback(() => {
     setPreviewingVoiceId(null);
@@ -579,6 +712,7 @@ export default function App() {
               onToggleMicPause={handleToggleMicPause}
               onEndOrResumeSession={handleEndOrResumeSession}
               onSendQuickReply={handleUserTurn}
+              onConfirmPending={handleConfirmPending}
               onOrbTap={handleOrbTap}
               onOpenMemory={() => setActiveTab('memory')}
               onOpenEngine={() => setActiveTab('engine')}
@@ -591,6 +725,10 @@ export default function App() {
               onFocusItem={handleFocusMemoryItem}
               onUpdateItem={handleUpdateMemoryItem}
               onForgetItem={handleForgetMemoryItem}
+              onCompleteItem={handleCompleteMemoryItem}
+              onToggleGoal={handleToggleGoal}
+              onCancelReminder={handleCancelReminder}
+              onConfirmPending={handleConfirmPending}
               onDeleteTimelineEntry={handleDeleteTimelineEntry}
               onClearNoiseTimeline={handleClearNoiseTimeline}
               onTellSomethingNew={handleTellSomethingNew}
@@ -613,6 +751,7 @@ export default function App() {
               onRetryInitModel={handleRetryInitModel}
               onUnloadModel={handleUnloadModel}
               onTestModel={handleTestModel}
+              onBenchmarkModel={handleBenchmarkModel}
               onRefreshModels={handleRefreshModels}
               onPreviewVoice={handlePreviewVoice}
               onStopVoicePreview={handleStopVoicePreview}

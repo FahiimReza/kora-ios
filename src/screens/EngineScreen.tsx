@@ -27,6 +27,7 @@ import {
   getRamPressure,
   removeCheckInSlot,
   toggleCheckInSlot,
+  type BenchmarkResult,
   type EngineSettings,
   type LlmRuntimeStatus,
   type LocalModelOption,
@@ -57,6 +58,7 @@ interface EngineScreenProps {
   onRetryInitModel: () => Promise<void>;
   onUnloadModel: () => Promise<void>;
   onTestModel: () => Promise<ModelTestResult>;
+  onBenchmarkModel?: () => Promise<BenchmarkResult>;
   onRefreshModels: () => Promise<void>;
   onPreviewVoice: (voice: VoiceProfile) => void;
   onStopVoicePreview: () => void;
@@ -76,6 +78,11 @@ const GPU_LAYER_PRESETS = [
   { label: '99 (All)', value: 99 },
 ];
 
+const CONTEXT_LENGTH_PRESETS = [
+  { label: '1024 (Safe)', value: 1024 },
+  { label: '1536 (Max)', value: 1536 },
+];
+
 export function EngineScreen({
   settings,
   availableModels,
@@ -90,6 +97,7 @@ export function EngineScreen({
   onRetryInitModel,
   onUnloadModel,
   onTestModel,
+  onBenchmarkModel,
   onRefreshModels,
   onPreviewVoice,
   onStopVoicePreview,
@@ -102,6 +110,8 @@ export function EngineScreen({
   const [timeError, setTimeError] = useState<string | null>(null);
   const [testingModel, setTestingModel] = useState(false);
   const [testResult, setTestResult] = useState<ModelTestResult | null>(null);
+  const [benchmarking, setBenchmarking] = useState(false);
+  const [benchmarkResult, setBenchmarkResult] = useState<BenchmarkResult | null>(null);
 
   const { activeModel } = settings;
   const ramPressure = getRamPressure(activeModel.ramUsedGb, activeModel.ramTotalGb);
@@ -149,6 +159,18 @@ export function EngineScreen({
       setTestResult(res);
     } finally {
       setTestingModel(false);
+    }
+  };
+
+  const handleBenchmarkPress = async () => {
+    if (!onBenchmarkModel) return;
+    setBenchmarking(true);
+    setBenchmarkResult(null);
+    try {
+      const res = await onBenchmarkModel();
+      setBenchmarkResult(res);
+    } finally {
+      setBenchmarking(false);
     }
   };
 
@@ -234,6 +256,38 @@ export function EngineScreen({
                 ]}
               />
             </View>
+            {activeModel.ramWarning && (
+              <Text style={styles.ramWarningText}>{activeModel.ramWarning}</Text>
+            )}
+          </View>
+
+          {/* Context Length (n_ctx) Presets */}
+          <View style={styles.gpuRow}>
+            <Text style={styles.gpuLabel}>Context (n_ctx)</Text>
+            <View style={styles.gpuPills}>
+              {CONTEXT_LENGTH_PRESETS.map((preset) => {
+                const selected = (settings.contextLength ?? 1024) === preset.value;
+                return (
+                  <Pressable
+                    key={preset.value}
+                    onPress={() => onUpdateSettings({ contextLength: preset.value })}
+                    style={[
+                      styles.gpuPill,
+                      selected && styles.gpuPillActive,
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.gpuPillText,
+                        selected && styles.gpuPillTextActive,
+                      ]}
+                    >
+                      {preset.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
           </View>
 
           {/* A13 Safe GPU Layer Tuning */}
@@ -301,9 +355,23 @@ export function EngineScreen({
                     </>
                   )}
                 </Pressable>
+                {onBenchmarkModel && (
+                  <Pressable
+                    disabled={benchmarking}
+                    onPress={handleBenchmarkPress}
+                    style={({ pressed }) => [styles.unloadBtn, pressed && styles.pressed]}
+                  >
+                    {benchmarking ? (
+                      <ActivityIndicator size="small" color={COLORS.emerald} />
+                    ) : (
+                      <Text style={[styles.unloadBtnText, { color: COLORS.emerald }]}>Bench</Text>
+                    )}
+                  </Pressable>
+                )}
                 <Pressable
                   onPress={() => {
                     setTestResult(null);
+                    setBenchmarkResult(null);
                     onUnloadModel();
                   }}
                   style={({ pressed }) => [styles.unloadBtn, pressed && styles.pressed]}
@@ -349,6 +417,24 @@ export function EngineScreen({
                 </>
               ) : (
                 <Text style={styles.errorBoxText}>{testResult.error}</Text>
+              )}
+            </View>
+          )}
+
+          {benchmarkResult && (
+            <View
+              style={[
+                styles.testResultBox,
+                benchmarkResult.ok ? styles.testOk : styles.testErr,
+              ]}
+            >
+              {benchmarkResult.ok ? (
+                <Text style={styles.testMetric}>
+                  Init {benchmarkResult.initMs ?? '—'} ms · TTFT {benchmarkResult.firstTokenMs} ms ·{' '}
+                  {benchmarkResult.tokensPerSecond ?? '—'} tok/s · ~{benchmarkResult.estimatedRamGb.toFixed(1)} GB · n_ctx {benchmarkResult.contextLength}
+                </Text>
+              ) : (
+                <Text style={styles.errorBoxText}>{benchmarkResult.error}</Text>
               )}
             </View>
           )}
@@ -795,6 +881,11 @@ const styles = StyleSheet.create({
   ramFill: {
     height: '100%',
     borderRadius: 999,
+  },
+  ramWarningText: {
+    marginTop: 5,
+    fontSize: 10,
+    color: COLORS.coolWarn,
   },
   gpuRow: {
     marginTop: 10,

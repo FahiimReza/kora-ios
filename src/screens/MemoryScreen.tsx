@@ -31,6 +31,10 @@ interface MemoryScreenProps {
   onFocusItem: (itemId: string) => void;
   onUpdateItem: (itemId: string, patch: { title: string; countdownLabel: string }) => void;
   onForgetItem: (itemId: string) => void;
+  onCompleteItem?: (itemId: string) => void;
+  onToggleGoal?: (goalId: string) => void;
+  onCancelReminder?: (reminderId: string) => void;
+  onConfirmPending?: (decision: 'confirm' | 'cancel') => void;
   onDeleteTimelineEntry: (entryId: string) => void;
   onClearNoiseTimeline: () => void;
   onTellSomethingNew: () => void;
@@ -46,6 +50,10 @@ export function MemoryScreen({
   onFocusItem,
   onUpdateItem,
   onForgetItem,
+  onCompleteItem,
+  onToggleGoal,
+  onCancelReminder,
+  onConfirmPending,
   onDeleteTimelineEntry,
   onClearNoiseTimeline,
   onTellSomethingNew,
@@ -102,6 +110,28 @@ export function MemoryScreen({
           <Text style={styles.title}>What I Remember</Text>
           <Text style={styles.subtitle}>Saved locally in SQLite · casual chat is ignored.</Text>
         </View>
+
+        {/* Pending Destructive Action Confirmation Banner */}
+        {store.pendingConfirmation && onConfirmPending && (
+          <View style={styles.confirmBanner}>
+            <Text style={styles.confirmEyebrow}>Confirm Action</Text>
+            <Text style={styles.confirmText}>{store.pendingConfirmation.prompt}</Text>
+            <View style={styles.confirmActions}>
+              <Pressable
+                onPress={() => onConfirmPending('confirm')}
+                style={({ pressed }) => [styles.confirmDeleteBtn, pressed && styles.pressed]}
+              >
+                <Text style={styles.confirmDeleteText}>Confirm</Text>
+              </Pressable>
+              <Pressable
+                onPress={() => onConfirmPending('cancel')}
+                style={({ pressed }) => [styles.confirmKeepBtn, pressed && styles.pressed]}
+              >
+                <Text style={styles.confirmKeepText}>Keep</Text>
+              </Pressable>
+            </View>
+          </View>
+        )}
 
         {/* 1. Proactive Focus Card */}
         <View style={styles.priorityCard}>
@@ -310,6 +340,19 @@ export function MemoryScreen({
                           <Text style={styles.actionText}>Edit</Text>
                         </Pressable>
 
+                        {onCompleteItem && !item.completed && (
+                          <Pressable
+                            onPress={() => {
+                              setOpenMenuId(null);
+                              onCompleteItem(item.id);
+                            }}
+                            style={styles.actionBtn}
+                          >
+                            <Check size={12} color={COLORS.emerald} strokeWidth={2.2} />
+                            <Text style={[styles.actionText, { color: COLORS.emerald }]}>Done</Text>
+                          </Pressable>
+                        )}
+
                         <Pressable
                           onPress={() => {
                             setOpenMenuId(null);
@@ -327,6 +370,104 @@ export function MemoryScreen({
                   </View>
                 );
               })}
+            </View>
+          )}
+        </View>
+
+        {/* 4. Goals */}
+        <View style={styles.section}>
+          <View style={styles.sectionHeaderRow}>
+            <Text style={styles.sectionTitle}>Goals</Text>
+            <Text style={styles.savedCount}>{store.goals.length} saved</Text>
+          </View>
+          {store.goals.length === 0 ? (
+            <View style={styles.emptyCard}>
+              <Text style={styles.emptySubtitle}>
+                Say &ldquo;Set a goal to study 2 hours daily&rdquo; to track one.
+              </Text>
+            </View>
+          ) : (
+            <View style={styles.memoryList}>
+              {store.goals.map((goal) => (
+                <Pressable
+                  key={goal.id}
+                  onPress={() => onToggleGoal?.(goal.id)}
+                  style={styles.compactRowCard}
+                >
+                  <View style={styles.memoryMainPress}>
+                    <Text
+                      style={[
+                        styles.memoryTitle,
+                        goal.status === 'completed' && styles.completedText,
+                      ]}
+                      numberOfLines={1}
+                    >
+                      {goal.title}
+                    </Text>
+                    <Text style={styles.heardAt}>
+                      {goal.targetLabel} · {goal.status}
+                    </Text>
+                  </View>
+                  <View
+                    style={[
+                      styles.statusPillSmall,
+                      goal.status === 'completed'
+                        ? styles.badgeUrgent
+                        : styles.badgeNormal,
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.countdownText,
+                        goal.status === 'completed'
+                          ? styles.countdownUrgent
+                          : styles.countdownNormal,
+                      ]}
+                    >
+                      {goal.status}
+                    </Text>
+                  </View>
+                </Pressable>
+              ))}
+            </View>
+          )}
+        </View>
+
+        {/* 5. Reminders */}
+        <View style={styles.section}>
+          <View style={styles.sectionHeaderRow}>
+            <Text style={styles.sectionTitle}>Reminders</Text>
+            <Text style={styles.savedCount}>
+              {store.reminders.filter((r) => r.status === 'scheduled').length} active
+            </Text>
+          </View>
+          {store.reminders.length === 0 ? (
+            <View style={styles.emptyCard}>
+              <Text style={styles.emptySubtitle}>
+                Say &ldquo;Remind me to review at 8:30 PM&rdquo; to schedule a local notification.
+              </Text>
+            </View>
+          ) : (
+            <View style={styles.memoryList}>
+              {store.reminders.slice(0, 8).map((rem) => (
+                <View key={rem.id} style={styles.compactRowCard}>
+                  <View style={styles.memoryMainPress}>
+                    <Text style={styles.memoryTitle} numberOfLines={1}>
+                      {rem.timeLabel} — {rem.message}
+                    </Text>
+                    <Text style={styles.heardAt}>{rem.status}</Text>
+                  </View>
+                  {rem.status === 'scheduled' && onCancelReminder && (
+                    <Pressable
+                      onPress={() => onCancelReminder(rem.id)}
+                      accessibilityLabel={`Cancel reminder ${rem.timeLabel}`}
+                      style={styles.timelineDeleteBtn}
+                    >
+                      <X size={15} color={COLORS.danger} strokeWidth={2} />
+                    </Pressable>
+                  )}
+                </View>
+              ))}
             </View>
           )}
         </View>
@@ -662,6 +803,80 @@ const styles = StyleSheet.create({
   errorText: {
     fontSize: 11,
     color: COLORS.coolWarn,
+  },
+  confirmBanner: {
+    marginBottom: 14,
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: 'rgba(239,68,68,0.45)',
+    backgroundColor: 'rgba(239,68,68,0.08)',
+    padding: 14,
+    gap: 8,
+  },
+  confirmEyebrow: {
+    fontSize: 11,
+    fontWeight: '600',
+    color: COLORS.danger,
+  },
+  confirmText: {
+    fontSize: 13,
+    lineHeight: 18,
+    color: COLORS.textPrimary,
+  },
+  confirmActions: {
+    flexDirection: 'row',
+    gap: 8,
+    marginTop: 2,
+  },
+  confirmDeleteBtn: {
+    flex: 1,
+    minHeight: 36,
+    borderRadius: 10,
+    backgroundColor: COLORS.danger,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  confirmDeleteText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: COLORS.textPrimary,
+  },
+  confirmKeepBtn: {
+    flex: 1,
+    minHeight: 36,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    backgroundColor: COLORS.surface,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  confirmKeepText: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: COLORS.textSecondary,
+  },
+  compactRowCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    backgroundColor: COLORS.surface,
+    paddingHorizontal: 14,
+    paddingVertical: 11,
+  },
+  completedText: {
+    textDecorationLine: 'line-through',
+    color: COLORS.textMuted,
+  },
+  statusPillSmall: {
+    borderRadius: 999,
+    borderWidth: 1,
+    paddingHorizontal: 8,
+    paddingVertical: 2,
   },
   fab: {
     position: 'absolute',

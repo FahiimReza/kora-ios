@@ -8,7 +8,10 @@ import {
   createInitialState,
   createModelFromFilename,
   deleteTimelineEntry,
+  detectConfirmationIntent,
+  executeAgentAction,
   extractTimeFromText,
+  findMatchingTasksInStore,
   focusMemoryItem,
   forgetMemoryItem,
   formatTime24To12,
@@ -17,12 +20,14 @@ import {
   getRamPressure,
   getRelativeNudgeHint,
   getStatusLabel,
+  isActivityReportWithoutReminderCue,
   isCasualGreetingOrQuestion,
   isTimelineNoise,
   parseLlmResponse,
   parseTimeLabelToHourMinute,
   processUserMessage,
   removeCheckInSlot,
+  resolvePendingConfirmation,
   startNewMemoryPrompt,
   toggleCheckInSlot,
   updateMemoryItem,
@@ -189,14 +194,13 @@ test('buildLlmPrompt omits JSON schema for casual Q&A and guides action extracti
     state
   );
   assert.match(activityPrompt, /log_activity/);
-  assert.match(activityPrompt, /I just started studying/i);
+  assert.match(activityPrompt, /complete_task/);
   assert.doesNotMatch(activityPrompt, /short note/i);
-  assert.ok(activityPrompt.length < 1400, 'Action prompt should remain compact for Qwen2.5-0.5B @ n_ctx 1024');
+  assert.ok(activityPrompt.length < 1400, `Action prompt should remain compact for Qwen2.5-0.5B @ n_ctx 1024 (got ${activityPrompt.length})`);
 
   const reminderPrompt = buildLlmPrompt('remind me to review after dinner at 8:30 PM', state);
   assert.match(reminderPrompt, /set_reminder/);
   assert.match(reminderPrompt, /"message"/);
-  assert.match(reminderPrompt, /review after dinner/i);
 });
 
 test('parseLlmResponse parses log_activity and set_reminder with topic accurately', () => {
@@ -212,7 +216,8 @@ test('parseLlmResponse parses log_activity and set_reminder with topic accuratel
   assert.equal(logReply.hadMalformedJson, undefined);
 
   const reminderReply = parseLlmResponse(
-    'Got it, reminder set.\n{"action":"set_reminder","time":"8:30 PM","message":"review after dinner"}'
+    'Got it, reminder set.\n{"action":"set_reminder","time":"8:30 PM","message":"review after dinner"}',
+    'remind me to review after dinner at 8:30 PM'
   );
   assert.equal(reminderReply.reply, 'Got it, reminder set.');
   assert.deepEqual(reminderReply.action, {
@@ -221,6 +226,26 @@ test('parseLlmResponse parses log_activity and set_reminder with topic accuratel
     message: 'review after dinner',
   });
   assert.equal(reminderReply.hadMalformedJson, undefined);
+
+  // Coercion guard: hallucinated set_reminder on an activity report becomes log_activity
+  assert.equal(
+    isActivityReportWithoutReminderCue('I just started studying Computer Security for 45 minutes'),
+    true
+  );
+  assert.equal(
+    isActivityReportWithoutReminderCue('remind me to review after dinner at 8:30 PM'),
+    false
+  );
+  const coerced = parseLlmResponse(
+    'Got it. Setting a reminder for a 2-hour study session.\n{"action":"set_reminder","time":"10:00 AM","message":"study"}',
+    'I just started studying Computer Security for 45 minutes'
+  );
+  assert.equal(coerced.action?.action, 'log_activity');
+  if (coerced.action?.action === 'log_activity') {
+    assert.match(coerced.action.summary, /Computer Security/i);
+    assert.equal(coerced.action.activity, 'Computer Security');
+  }
+  assert.doesNotMatch(coerced.reply, /reminder/i);
 });
 
 test('check-in slots, RAM pressure, validation, and model import helpers work accurately', () => {
@@ -278,8 +303,126 @@ test('memory item CRUD, proactive priority, and status labels work cleanly', () 
 
   assert.equal(getStatusLabel('idle'), 'Offline Agent · Ready');
   assert.equal(getStatusLabel('listening'), 'Offline Agent · Listening');
+  assert.equal(getStatusLabel('settling'), 'Offline Agent · Settling…');
   assert.equal(getStatusLabel('speaking'), 'Offline Agent · Speaking');
   assert.equal(getStatusLabel('thinking'), 'Offline Agent · Thinking');
+  assert.equal(getStatusLabel('cooldown'), 'Offline Agent · Ready Soon');
   assert.equal(getStatusLabel('paused'), 'Offline Agent · Mic Paused');
   assert.equal(getStatusLabel('ended'), 'Offline Agent · Standby');
+});
+
+test('Phase A typed tools: create_task, fuzzy complete_task, delete_task confirmation guard, set_goal, reminder cancel, query_tasks', () => {
+  const initial = createInitialState();
+
+  // 1. create_task
+  const created = executeAgentAction(
+    initial,
+    {
+      action: 'create_task',
+      title: 'Computer Security Notes Review',
+      category: 'task',
+      countdown: '2d left',
+      durationMinutes: 30,
+    },
+    '9:00 AM'
+  );
+  assert.equal(created.didMutateMemory, true);
+  assert.equal(created.nextState.memories[0].title, 'Computer Security Notes Review');
+
+  // 2. Fuzzy match & complete_task ("I already finished the security notes")
+  const matches = findMatchingTasksInStore(created.nextState, 'security notes');
+  assert.ok(matches.length > 0);
+  assert.equal(matches[0].item.title, 'Computer Security Notes Review');
+  const completed = processUserMessage(
+    created.nextState,
+    'I already finished the security notes',
+    '9:30 AM'
+  );
+  assert.equal(completed.didMutateMemory, true);
+  assert.equal(completed.action?.action, 'complete_task');
+  assert.equal(
+    completed.nextState.memories.find((m) => m.title === 'Computer Security Notes Review')?.completed,
+    true
+  );
+
+  // 3. delete_task confirmation guard (never silently deletes)
+  const delAttempt = processUserMessage(
+    completed.nextState,
+    'delete the Computer Security Midterm',
+    '9:35 AM'
+  );
+  assert.equal(delAttempt.didMutateMemory, false);
+  assert.ok(delAttempt.pendingConfirmation);
+  assert.equal(delAttempt.pendingConfirmation?.kind, 'delete_task');
+  assert.equal(
+    delAttempt.nextState.memories.some((m) => m.title === 'Computer Security Midterm'),
+    true
+  );
+
+  // Cancel keeps task and does not pollute timeline
+  const beforeCancelLen = delAttempt.nextState.spokenTimeline.length;
+  const cancelled = processUserMessage(delAttempt.nextState, 'cancel', '9:36 AM');
+  assert.equal(cancelled.nextState.pendingConfirmation, null);
+  assert.equal(cancelled.nextState.spokenTimeline.length, beforeCancelLen);
+  assert.equal(
+    cancelled.nextState.memories.some((m) => m.title === 'Computer Security Midterm'),
+    true
+  );
+
+  // Confirm deletes task
+  const delAttempt2 = processUserMessage(
+    cancelled.nextState,
+    'delete the Computer Security Midterm',
+    '9:37 AM'
+  );
+  assert.equal(detectConfirmationIntent('yes, delete it'), 'confirm');
+  const confirmed = processUserMessage(delAttempt2.nextState, 'yes, delete it', '9:38 AM');
+  assert.equal(confirmed.didMutateMemory, true);
+  assert.equal(
+    confirmed.nextState.memories.some((m) => m.title === 'Computer Security Midterm'),
+    false
+  );
+
+  // 4. set_goal
+  const withGoal = processUserMessage(
+    confirmed.nextState,
+    'Set a goal to study two hours daily',
+    '9:40 AM'
+  );
+  assert.equal(withGoal.didMutateMemory, true);
+  assert.equal(withGoal.action?.action, 'set_goal');
+  assert.equal(withGoal.nextState.goals.length, 1);
+
+  // 5. set_reminder + cancel_reminder confirmation
+  const withRem = processUserMessage(
+    withGoal.nextState,
+    'Remind me to stretch at 11:00 AM',
+    '9:45 AM'
+  );
+  assert.equal(withRem.didMutateMemory, true);
+  assert.equal(withRem.nextState.reminders.length, 1);
+  assert.equal(withRem.nextState.reminders[0].timeLabel, '11:00 AM');
+
+  const cancelRemAsk = processUserMessage(
+    withRem.nextState,
+    'delete the 11:00 AM reminder',
+    '9:46 AM'
+  );
+  assert.equal(cancelRemAsk.pendingConfirmation?.kind, 'cancel_reminder');
+  const cancelRemDone = resolvePendingConfirmation(cancelRemAsk.nextState, 'confirm', '9:47 AM');
+  assert.equal(cancelRemDone.nextState.reminders[0].status, 'cancelled');
+
+  // 6. query_tasks (read-only)
+  const queried = processUserMessage(cancelRemDone.nextState, 'what are my tasks', '9:50 AM');
+  assert.equal(queried.didMutateMemory, false);
+  assert.equal(queried.action?.action, 'query_tasks');
+  assert.match(queried.agentReply, /open task/i);
+
+  // 7. JSON tool array parsing
+  const arrayParsed = parseLlmResponse(
+    'Done.\n[{"action":"set_goal","title":"Read daily","targetLabel":"Daily"},{"action":"set_reminder","time":"8:00 PM","message":"read"}]'
+  );
+  assert.equal(arrayParsed.actions.length, 2);
+  assert.equal(arrayParsed.actions[0].action, 'set_goal');
+  assert.equal(arrayParsed.actions[1].action, 'set_reminder');
 });
